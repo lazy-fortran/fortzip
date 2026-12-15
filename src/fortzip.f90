@@ -6,11 +6,15 @@ module fortzip
     use fortzip_inflate, only: inflate_raw, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
         ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
     use fortzip_deflate, only: deflate_raw
+    use fortzip_archive, only: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, &
+        zip_add, zip_copy, zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
     implicit none
     private
     public :: crc32, adler32, inflate_raw, deflate_raw
     public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress
     public :: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
+    public :: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, zip_add, zip_copy
+    public :: zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
 
 contains
 

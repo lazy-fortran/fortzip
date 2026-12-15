@@ -5,12 +5,12 @@ the ZIP container that docx, xlsx and pptx files use.
 
 ## Z1: ZIP archives
 
-- [ ] Read: end of central directory, central directory, local headers, data
+- [x] Read: end of central directory, central directory, local headers, data
       descriptors, ZIP64, stored and deflated entries, CRC-32 checked.
-- [ ] Write: new entries stored or deflated, and unchanged entries copied with
+- [x] Write: new entries stored or deflated, and unchanged entries copied with
       their compressed bytes, so a rewritten archive keeps every untouched
       entry byte for byte.
-- [ ] Entry names as UTF-8 (general purpose bit 11) and as code page 437.
+- [x] Entry names as UTF-8 (general purpose bit 11) and as code page 437.
 
 Acceptance: archives that Info-ZIP `zip` writes in the test, where it is
 installed, read back to the same bytes, including ZIP64 (`zip -fz`) and data
@@ -18,3 +18,6 @@ descriptors (`zip` from standard input). Archives fortzip writes pass
 `unzip -t`. An
 archive rewritten with one replaced entry differs from the original only in
 that entry and the directory records.
+
+Open: the writer emits no ZIP64 records yet, so archives it writes stay below
+65535 entries and 4 GiB. Code page 437 names are read as bytes, not converted.
