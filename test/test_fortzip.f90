@@ -1,9 +1,31 @@
+module progress_watch
+    ! What the progress callback of inflate saw.
+    use iso_fortran_env, only: int8
+    use iso_c_binding, only: c_ptr, c_loc, c_associated, c_null_ptr
+    implicit none
+    type(c_ptr) :: seen = c_null_ptr
+    integer :: calls = 0, last = 0
+    logical :: still = .true., grew = .true.
+contains
+    subroutine watch(out, n)
+        integer(int8), intent(in), target :: out(:)
+        integer, intent(in) :: n
+        calls = calls + 1
+        grew = grew .and. n >= last
+        last = n
+        if (c_associated(seen)) still = still .and. c_associated(seen, c_loc(out))
+        seen = c_loc(out)
+    end subroutine watch
+end module progress_watch
+
 program test_fortzip
     !! Against the system zlib on inputs generated here: zlib's streams of every
     !! level decode, ours of every level are decoded by zlib, checksums agree,
     !! gzip members (with every optional header field) decode, and damaged
     !! streams are refused.
     use iso_fortran_env, only: int8, int32
+    use iso_c_binding, only: c_loc, c_associated, c_null_ptr
+    use progress_watch, only: watch, seen, calls, last, still, grew
     use fortzip
     use zlib_reference, only: zlib_open, ref_compress, ref_uncompress, ref_crc32, ref_adler32
     implicit none
@@ -20,10 +42,31 @@ program test_fortzip
     end do
     call check_gzip_members()
     call check_damage()
+    call check_progress(make_input(4))
     write (*, '(a, i0, a, i0, a)') "fortzip: ", checked, " checks, ", failures, " failures"
     if (failures > 0) error stop 1
 
 contains
+
+    subroutine check_progress(data)
+        ! The output as it is made: never less than before, always in the same
+        ! place, which is the buffer handed over, and whole at the end.
+        integer(int8), intent(in) :: data(:)
+        integer(int8), allocatable, target :: theirs(:), back(:)
+        integer :: status
+        theirs = ref_compress([data, data, data, data], 6)
+        seen = c_null_ptr
+        calls = 0
+        last = 0
+        still = .true.
+        grew = .true.
+        call zlib_decompress(theirs, back, status, expected=4 * size(data), progress=watch)
+        call check(status == ZIP_OK .and. same(back, [data, data, data, data]), "progress: decoded")
+        call check(calls >= 1 .and. grew .and. last == 4 * size(data), "progress: grows to the whole")
+        call check(still .and. c_associated(seen, c_loc(back)), "progress: the buffer never moves")
+        call zlib_decompress(theirs, back, status, expected=size(data), progress=watch)
+        call check(status == ZIP_ERR_DATA, "progress: more than expected is an error, not a move")
+    end subroutine check_progress
 
     subroutine check(ok, what)
         logical, intent(in) :: ok
