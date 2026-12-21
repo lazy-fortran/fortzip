@@ -190,18 +190,16 @@ contains
     subroutine fixed(r, src)
         type(reader_t), intent(inout) :: r
         integer(int8), intent(in) :: src(:)
-        type(huffman_t), save :: lit, dist
-        logical, save :: ready = .false.
+        ! built for each block, not kept, so that threads share no state
+        type(huffman_t) :: lit, dist
         integer :: lengths(0:287)
-        if (.not. ready) then
-            lengths(0:143) = 8
-            lengths(144:255) = 9
-            lengths(256:279) = 7
-            lengths(280:287) = 8
-            ready = build(lit, lengths, 288)
-            lengths(0:29) = 5
-            ready = ready .and. build(dist, lengths, 30)
-        end if
+        lengths(0:143) = 8
+        lengths(144:255) = 9
+        lengths(256:279) = 7
+        lengths(280:287) = 8
+        if (.not. build(lit, lengths, 288)) continue
+        lengths(0:29) = 5
+        if (.not. build(dist, lengths, 30)) continue
         call codes(r, src, lit, dist)
     end subroutine fixed
 
