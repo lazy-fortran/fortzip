@@ -4,8 +4,8 @@ module fortzip_inflate
     use fortzip_tables, only: LEN_BASE, LEN_EXTRA, DIST_BASE, DIST_EXTRA, CL_ORDER
     implicit none
     private
-    public :: inflate_raw, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, &
-        ZIP_ERR_HEADER
+    public :: inflate_raw, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
+        ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
 
     integer, parameter :: ZIP_OK = 0, ZIP_ERR_DATA = 1, ZIP_ERR_TRUNCATED = 2, &
         ZIP_ERR_CHECKSUM = 3, ZIP_ERR_HEADER = 4
@@ -28,21 +28,38 @@ module fortzip_inflate
         integer :: status = ZIP_OK
         integer(int8), allocatable :: out(:)
         integer :: n = 0
+        ! the output stays where it is (another thread reads it): no growing
+        logical :: fixed = .false.
     end type reader_t
+
+    abstract interface
+        subroutine inflate_progress(out, n)
+            !! out(1:n) is final: called after each block, from the inflating
+            !! thread, with the buffer that inflate_raw hands over at the end.
+            import :: int8
+            integer(int8), intent(in), target :: out(:)
+            integer, intent(in) :: n
+        end subroutine inflate_progress
+    end interface
 
 contains
 
-    subroutine inflate_raw(src, out, status, used, expected)
+    subroutine inflate_raw(src, out, status, used, expected, progress)
         !! Raw DEFLATE data in src into out (exactly sized). `used` is the number
         !! of input bytes the stream occupied, for the framing that follows it.
         !! `expected`, the size the caller knows, spares growing and copying.
+        !! With `progress` (and `expected`) the output never moves, so the
+        !! callback may hand it to a thread that reads what is final; more
+        !! output than expected is then ZIP_ERR_DATA.
         integer(int8), intent(in) :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer, intent(out), optional :: used
         integer, intent(in), optional :: expected
-        type(reader_t) :: r
+        procedure(inflate_progress), optional :: progress
+        type(reader_t), target :: r
         integer :: last, kind
+        r%fixed = present(progress) .and. present(expected)
         if (present(expected)) then
             ! no more than DEFLATE can expand to (258 bytes from two bits)
             allocate (r%out(max(1, min(expected, int(min(1032_int64 * size(src) + 64, &
@@ -65,6 +82,7 @@ contains
                 r%status = ZIP_ERR_DATA
             end select
             if (r%status /= ZIP_OK) exit
+            if (present(progress)) call progress(r%out, r%n)
             if (last == 1) exit
         end do
         status = r%status
@@ -163,6 +181,10 @@ contains
         integer, intent(in) :: extra
         integer(int8), allocatable :: grown(:)
         if (r%n + extra <= size(r%out)) return
+        if (r%fixed) then
+            r%status = ZIP_ERR_DATA
+            return
+        end if
         allocate (grown(max(2 * size(r%out), r%n + extra)))
         grown(1:r%n) = r%out(1:r%n)
         call move_alloc(grown, r%out)
@@ -183,6 +205,7 @@ contains
             return
         end if
         call reserve(r, length)
+        if (r%status /= ZIP_OK) return
         ! Whole bytes still in the bit buffer come first, then the input itself.
         k = 0
         do while (k < length .and. r%nbits >= 8)
@@ -284,7 +307,10 @@ contains
             sym = decode(r, src, lit)
             if (r%status /= ZIP_OK) return
             if (sym < 256) then
-                if (r%n == size(r%out)) call reserve(r, 1)
+                if (r%n == size(r%out)) then
+                    call reserve(r, 1)
+                    if (r%status /= ZIP_OK) return
+                end if
                 r%n = r%n + 1
                 r%out(r%n) = to_byte(sym)
             else if (sym == 256) then
@@ -307,7 +333,10 @@ contains
                     r%status = ZIP_ERR_DATA
                     return
                 end if
-                if (r%n + length > size(r%out)) call reserve(r, length)
+                if (r%n + length > size(r%out)) then
+                    call reserve(r, length)
+                    if (r%status /= ZIP_OK) return
+                end if
                 if (d >= length) then
                     r%out(r%n + 1:r%n + length) = r%out(r%n + 1 - d:r%n + length - d)
                 else

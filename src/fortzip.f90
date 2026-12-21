@@ -3,14 +3,14 @@ module fortzip
     !! checksums, in Fortran only. Data are byte arrays (integer(int8)).
     use iso_fortran_env, only: int8, int32, int64
     use fortzip_checksum, only: crc32, adler32
-    use fortzip_inflate, only: inflate_raw, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
+    use fortzip_inflate, only: inflate_raw, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
         ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
     use fortzip_deflate, only: deflate_raw
     use fortzip_archive, only: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, &
         zip_add, zip_copy, zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
     implicit none
     private
-    public :: crc32, adler32, inflate_raw, deflate_raw
+    public :: crc32, adler32, inflate_raw, inflate_progress, deflate_raw
     public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress
     public :: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
     public :: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, zip_add, zip_copy
@@ -43,13 +43,15 @@ contains
         out(3 + size(body):6 + size(body)) = be32(adler32(src))
     end subroutine zlib_compress
 
-    subroutine zlib_decompress(src, out, status, expected)
+    subroutine zlib_decompress(src, out, status, expected, progress)
         !! A zlib stream into out; status ZIP_OK or the first defect found.
-        !! `expected`, the size the caller knows, spares growing and copying.
+        !! `expected`, the size the caller knows, spares growing and copying;
+        !! `progress` sees the output as it is made (see inflate_raw).
         integer(int8), intent(in) :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer, intent(in), optional :: expected
+        procedure(inflate_progress), optional :: progress
         integer :: cmf, flg, used
         if (size(src) < 6) then
             allocate (out(0))
@@ -65,7 +67,7 @@ contains
             status = ZIP_ERR_HEADER
             return
         end if
-        call inflate_raw(src(3:), out, status, used, expected)
+        call inflate_raw(src(3:), out, status, used, expected, progress)
         if (status /= ZIP_OK) return
         if (2 + used + 4 > size(src)) then
             status = ZIP_ERR_TRUNCATED
