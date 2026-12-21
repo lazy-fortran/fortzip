@@ -1,15 +1,19 @@
 module progress_watch
     ! What the progress callback of inflate saw.
     use iso_fortran_env, only: int8
-    use iso_c_binding, only: c_ptr, c_loc, c_associated, c_null_ptr
+    use iso_c_binding, only: c_ptr, c_loc, c_associated, c_null_ptr, c_f_pointer
     implicit none
     type(c_ptr) :: seen = c_null_ptr
     integer :: calls = 0, last = 0
     logical :: still = .true., grew = .true.
 contains
-    subroutine watch(out, n)
+    subroutine watch(out, n, context)
         integer(int8), intent(in), target :: out(:)
         integer, intent(in) :: n
+        type(c_ptr), intent(in) :: context
+        integer, pointer :: mark
+        call c_f_pointer(context, mark)
+        mark = mark + 1
         calls = calls + 1
         grew = grew .and. n >= last
         last = n
@@ -53,18 +57,23 @@ contains
         ! place, which is the buffer handed over, and whole at the end.
         integer(int8), intent(in) :: data(:)
         integer(int8), allocatable, target :: theirs(:), back(:)
+        integer, target :: marks
         integer :: status
+        marks = 0
         theirs = ref_compress([data, data, data, data], 6)
         seen = c_null_ptr
         calls = 0
         last = 0
         still = .true.
         grew = .true.
-        call zlib_decompress(theirs, back, status, expected=4 * size(data), progress=watch)
+        call zlib_decompress(theirs, back, status, expected=4 * size(data), progress=watch, &
+            context=c_loc(marks))
         call check(status == ZIP_OK .and. same(back, [data, data, data, data]), "progress: decoded")
+        call check(marks == calls, "progress: the caller's context comes with each call")
         call check(calls >= 1 .and. grew .and. last == 4 * size(data), "progress: grows to the whole")
         call check(still .and. c_associated(seen, c_loc(back)), "progress: the buffer never moves")
-        call zlib_decompress(theirs, back, status, expected=size(data), progress=watch)
+        call zlib_decompress(theirs, back, status, expected=size(data), progress=watch, &
+            context=c_loc(marks))
         call check(status == ZIP_ERR_DATA, "progress: more than expected is an error, not a move")
     end subroutine check_progress
 

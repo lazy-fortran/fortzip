@@ -2,6 +2,7 @@ module fortzip
     !! DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) streams and their
     !! checksums, in Fortran only. Data are byte arrays (integer(int8)).
     use iso_fortran_env, only: int8, int32, int64
+    use iso_c_binding, only: c_ptr
     use fortzip_checksum, only: crc32, adler32
     use fortzip_inflate, only: inflate_raw, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
         ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
@@ -43,7 +44,7 @@ contains
         out(3 + size(body):6 + size(body)) = be32(adler32(src))
     end subroutine zlib_compress
 
-    subroutine zlib_decompress(src, out, status, expected, progress)
+    subroutine zlib_decompress(src, out, status, expected, progress, context)
         !! A zlib stream into out; status ZIP_OK or the first defect found.
         !! `expected`, the size the caller knows, spares growing and copying;
         !! `progress` sees the output as it is made (see inflate_raw).
@@ -52,6 +53,7 @@ contains
         integer, intent(out) :: status
         integer, intent(in), optional :: expected
         procedure(inflate_progress), optional :: progress
+        type(c_ptr), intent(in), optional :: context
         integer :: cmf, flg, used
         if (size(src) < 6) then
             allocate (out(0))
@@ -67,7 +69,7 @@ contains
             status = ZIP_ERR_HEADER
             return
         end if
-        call inflate_raw(src(3:), out, status, used, expected, progress)
+        call inflate_raw(src(3:), out, status, used, expected, progress, context)
         if (status /= ZIP_OK) return
         if (2 + used + 4 > size(src)) then
             status = ZIP_ERR_TRUNCATED
