@@ -1,6 +1,7 @@
 module fortzip_inflate
     !! DEFLATE decoding (RFC 1951) with table lookup for codes up to FAST_BITS long.
     use iso_fortran_env, only: int8, int64
+    use iso_c_binding, only: c_ptr, c_null_ptr
     use fortzip_tables, only: LEN_BASE, LEN_EXTRA, DIST_BASE, DIST_EXTRA, CL_ORDER
     implicit none
     private
@@ -33,18 +34,20 @@ module fortzip_inflate
     end type reader_t
 
     abstract interface
-        subroutine inflate_progress(out, n)
+        subroutine inflate_progress(out, n, context)
             !! out(1:n) is final: called after each block, from the inflating
-            !! thread, with the buffer that inflate_raw hands over at the end.
-            import :: int8
+            !! thread, with the buffer that inflate_raw hands over at the end;
+            !! context is the caller's, as given to inflate_raw.
+            import :: int8, c_ptr
             integer(int8), intent(in), target :: out(:)
             integer, intent(in) :: n
+            type(c_ptr), intent(in) :: context
         end subroutine inflate_progress
     end interface
 
 contains
 
-    subroutine inflate_raw(src, out, status, used, expected, progress)
+    subroutine inflate_raw(src, out, status, used, expected, progress, context)
         !! Raw DEFLATE data in src into out (exactly sized). `used` is the number
         !! of input bytes the stream occupied, for the framing that follows it.
         !! `expected`, the size the caller knows, spares growing and copying.
@@ -57,9 +60,13 @@ contains
         integer, intent(out), optional :: used
         integer, intent(in), optional :: expected
         procedure(inflate_progress), optional :: progress
+        type(c_ptr), intent(in), optional :: context
         type(reader_t), target :: r
+        type(c_ptr) :: ctx
         integer :: last, kind
         r%fixed = present(progress) .and. present(expected)
+        ctx = c_null_ptr
+        if (present(context)) ctx = context
         if (present(expected)) then
             ! no more than DEFLATE can expand to (258 bytes from two bits)
             allocate (r%out(max(1, min(expected, int(min(1032_int64 * size(src) + 64, &
@@ -82,7 +89,7 @@ contains
                 r%status = ZIP_ERR_DATA
             end select
             if (r%status /= ZIP_OK) exit
-            if (present(progress)) call progress(r%out, r%n)
+            if (present(progress)) call progress(r%out, r%n, ctx)
             if (last == 1) exit
         end do
         status = r%status
