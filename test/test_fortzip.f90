@@ -127,6 +127,16 @@ contains
             call zlib_decompress(ours, back, status)
             call check(status == ZIP_OK .and. same(back, data), name // &
                 ": our stream round trip, level " // str(level))
+            ! a size given, right, too small or too large, changes nothing
+            call zlib_decompress(theirs, back, status, expected=size(data))
+            call check(status == ZIP_OK .and. same(back, data), name // &
+                ": the expected size, level " // str(level))
+            call zlib_decompress(theirs, back, status, expected=size(data) / 3)
+            call check(status == ZIP_OK .and. same(back, data), name // &
+                ": too small an expected size, level " // str(level))
+            call zlib_decompress(theirs, back, status, expected=2 * size(data) + 7)
+            call check(status == ZIP_OK .and. same(back, data), name // &
+                ": too large an expected size, level " // str(level))
             if (level == 9) then
                 size_theirs9 = size(theirs)
                 size_ours9 = size(ours)

@@ -32,16 +32,24 @@ module fortzip_inflate
 
 contains
 
-    subroutine inflate_raw(src, out, status, used)
+    subroutine inflate_raw(src, out, status, used, expected)
         !! Raw DEFLATE data in src into out (exactly sized). `used` is the number
         !! of input bytes the stream occupied, for the framing that follows it.
+        !! `expected`, the size the caller knows, spares growing and copying.
         integer(int8), intent(in) :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer, intent(out), optional :: used
+        integer, intent(in), optional :: expected
         type(reader_t) :: r
         integer :: last, kind
-        allocate (r%out(max(4096, 4 * size(src))))
+        if (present(expected)) then
+            ! no more than DEFLATE can expand to (258 bytes from two bits)
+            allocate (r%out(max(1, min(expected, int(min(1032_int64 * size(src) + 64, &
+                int(huge(1), int64)))))))
+        else
+            allocate (r%out(max(4096, 4 * size(src))))
+        end if
         do
             last = getbits(r, src, 1)
             kind = getbits(r, src, 2)
@@ -62,8 +70,11 @@ contains
         status = r%status
         ! Bytes whose bits were consumed, the last one only partly.
         if (present(used)) used = min(size(src), (8 * (r%pos - 1 + r%pad) - r%nbits + 7) / 8)
-        allocate (out(r%n))
-        out = r%out(1:r%n)
+        if (r%n == size(r%out)) then
+            call move_alloc(r%out, out)
+        else
+            out = r%out(1:r%n)
+        end if
     end subroutine inflate_raw
 
     ! --- bits ---------------------------------------------------------------
@@ -273,7 +284,7 @@ contains
             sym = decode(r, src, lit)
             if (r%status /= ZIP_OK) return
             if (sym < 256) then
-                call reserve(r, 1)
+                if (r%n == size(r%out)) call reserve(r, 1)
                 r%n = r%n + 1
                 r%out(r%n) = to_byte(sym)
             else if (sym == 256) then
@@ -296,11 +307,15 @@ contains
                     r%status = ZIP_ERR_DATA
                     return
                 end if
-                call reserve(r, length)
-                ! Byte by byte: a match may overlap the bytes it is producing.
-                do k = r%n + 1, r%n + length
-                    r%out(k) = r%out(k - d)
-                end do
+                if (r%n + length > size(r%out)) call reserve(r, length)
+                if (d >= length) then
+                    r%out(r%n + 1:r%n + length) = r%out(r%n + 1 - d:r%n + length - d)
+                else
+                    ! Byte by byte: the match overlaps the bytes it is producing.
+                    do k = r%n + 1, r%n + length
+                        r%out(k) = r%out(k - d)
+                    end do
+                end if
                 r%n = r%n + length
             end if
         end do
