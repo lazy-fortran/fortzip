@@ -199,7 +199,9 @@ contains
             allocate (data(last - p + 1))
             data = arc%bytes(p:last)
         case (8)
-            call inflate_raw(arc%bytes(p:last), data, status, used)
+            ! the size the entry records: inflate neither grows nor copies
+            call inflate_raw(arc%bytes(p:last), data, status, used, &
+                expected=int(min(arc%entries(k)%usize, int(huge(1), int64))))
             if (status /= ZIP_OK) return
         case default
             allocate (data(0))
