@@ -238,7 +238,8 @@ contains
             if (same4(src, older + length - 3, at + length - 3)) then
                 differs = ieor(load64(src, older), word)
                 if (differs /= 0) then
-                    k = shiftr(trailz(differs), 3)
+                    ! int64, as nvfortran 26.11 fails on a shift of trailz itself.
+                    k = shiftr(int(trailz(differs), int64), 3)
                 else
                     k = 8
                     do
@@ -251,7 +252,7 @@ contains
                         end if
                         differs = ieor(load64(src, older + k), load64(src, at + k))
                         if (differs /= 0) then
-                            k = k + shiftr(trailz(differs), 3)
+                            k = k + shiftr(int(trailz(differs), int64), 3)
                             exit
                         end if
                         k = k + 8

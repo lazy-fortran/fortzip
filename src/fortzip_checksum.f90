@@ -5,34 +5,38 @@ module fortzip_checksum
     private
     public :: crc32, adler32
 
-    integer :: i_
+    integer :: i_, k_
     logical, parameter :: LITTLE_ENDIAN = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1_int32
-    integer(int32), parameter :: ALL_BITS = -1, POLYNOMIAL = -306674912     ! EDB88320, reflected
-    ! Remainders of the 256 bytes, after one to eight bits each, and then of a
-    ! byte that k zero bytes follow. Constants, so that threads may share them.
-    integer(int32), parameter :: B1(0:255) = [(ieor(shiftr(i_, 1), iand(-iand(i_, 1), POLYNOMIAL)), i_ = 0, 255)]
-    integer(int32), parameter :: B2(0:255) = ieor(shiftr(B1, 1), iand(-iand(B1, 1), POLYNOMIAL))
-    integer(int32), parameter :: B3(0:255) = ieor(shiftr(B2, 1), iand(-iand(B2, 1), POLYNOMIAL))
-    integer(int32), parameter :: B4(0:255) = ieor(shiftr(B3, 1), iand(-iand(B3, 1), POLYNOMIAL))
-    integer(int32), parameter :: B5(0:255) = ieor(shiftr(B4, 1), iand(-iand(B4, 1), POLYNOMIAL))
-    integer(int32), parameter :: B6(0:255) = ieor(shiftr(B5, 1), iand(-iand(B5, 1), POLYNOMIAL))
-    integer(int32), parameter :: B7(0:255) = ieor(shiftr(B6, 1), iand(-iand(B6, 1), POLYNOMIAL))
-    integer(int32), parameter :: T0(0:255) = ieor(shiftr(B7, 1), iand(-iand(B7, 1), POLYNOMIAL))
-    integer(int32), parameter :: T1(0:255) = [(ieor(shiftr(T0(i_), 8), T0(iand(T0(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T2(0:255) = [(ieor(shiftr(T1(i_), 8), T0(iand(T1(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T3(0:255) = [(ieor(shiftr(T2(i_), 8), T0(iand(T2(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T4(0:255) = [(ieor(shiftr(T3(i_), 8), T0(iand(T3(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T5(0:255) = [(ieor(shiftr(T4(i_), 8), T0(iand(T4(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T6(0:255) = [(ieor(shiftr(T5(i_), 8), T0(iand(T5(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T7(0:255) = [(ieor(shiftr(T6(i_), 8), T0(iand(T6(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T8(0:255) = [(ieor(shiftr(T7(i_), 8), T0(iand(T7(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T9(0:255) = [(ieor(shiftr(T8(i_), 8), T0(iand(T8(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T10(0:255) = [(ieor(shiftr(T9(i_), 8), T0(iand(T9(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T11(0:255) = [(ieor(shiftr(T10(i_), 8), T0(iand(T10(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T12(0:255) = [(ieor(shiftr(T11(i_), 8), T0(iand(T11(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T13(0:255) = [(ieor(shiftr(T12(i_), 8), T0(iand(T12(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T14(0:255) = [(ieor(shiftr(T13(i_), 8), T0(iand(T13(i_), 255))), i_ = 0, 255)]
-    integer(int32), parameter :: T15(0:255) = [(ieor(shiftr(T14(i_), 8), T0(iand(T14(i_), 255))), i_ = 0, 255)]
+    ! Remainders of the single bits of a byte that 0 to 15 zero bytes follow,
+    ! modulo the reflected polynomial EDB88320. Literals, because nvfortran does
+    ! not finish with constants that refer to each other sixteen levels deep.
+    integer(int32), parameter :: BITS(0:7, 0:15) = reshape([integer(int32) :: &
+        1996959894, -301047508, 124634137, 249268274, 498536548, 997073096, 1994146192, &
+        -306674912, 421212481, 842424962, 1684849924, -925267448, 1254232657, -1786501982, &
+        -260485371, 998479947, 29518391, 59036782, 118073564, 236147128, 472294256, 944588512, &
+        1889177024, -516613248, -1195612315, -1442199413, -1889364137, -978048785, 1343838111, &
+        -1607291074, -1693165507, -312887749, 1029712304, 2059424608, -176118080, 812665793, &
+        1625331586, -1044304124, 1492342857, -1310281582, -883108955, 1304994059, -1684979178, &
+        -330071443, 64357019, 128714038, 257428076, 514856152, -1502147660, -1751183063, &
+        -196140013, 871321191, 1742642382, -809682532, 1141601657, -2011763982, -861273954, &
+        1109723005, -2075521286, -739959883, 2092642603, -109682090, 698204909, 1396409818, &
+        393942083, 787884166, 1575768332, -1143430632, -1396686223, -2098101597, -560856313, &
+        1716846671, -272471234, 83218493, 166436986, 332873972, 665747944, 1331495888, &
+        -1631975520, -435877631, -1047601216, 1483520449, -1327926398, -1161567931, &
+        -1359559477, -2036559913, -699917841, 2011248031, -1683665809, -331637089, 50740095, &
+        101480190, 202960380, 405920760, 811841520, 1623683040, -577316475, 1616688459, &
+        -1061590378, 1510200173, -1274566950, -1283568651, -1114795605, -1603656425, &
+        -1659903626, -512834387, 430739227, 861478454, 1722956908, -849053480, 1102706673, &
+        -2089553950, -1174676504, -1467567727, -1971559069, -813052793, 1147313999, &
+        -2000339298, -889488515, 1317531835, -1368878703, -2019547805, -734966649, 1930665807, &
+        -433635682, 390036349, 780072698, 1560145396], [8, 16])
+    ! The remainders of all bytes. Constants, so that threads may share them.
+    integer(int32), parameter :: T(0:255, 0:15) = reshape([((ieor(ieor( &
+        ieor(BITS(0, k_) * iand(shiftr(i_, 0), 1), BITS(1, k_) * iand(shiftr(i_, 1), 1)), &
+        ieor(BITS(2, k_) * iand(shiftr(i_, 2), 1), BITS(3, k_) * iand(shiftr(i_, 3), 1))), ieor( &
+        ieor(BITS(4, k_) * iand(shiftr(i_, 4), 1), BITS(5, k_) * iand(shiftr(i_, 5), 1)), &
+        ieor(BITS(6, k_) * iand(shiftr(i_, 6), 1), BITS(7, k_) * iand(shiftr(i_, 7), 1)))), &
+        i_ = 0, 255), k_ = 0, 15)], [256, 16])
 
 contains
 
@@ -56,16 +60,16 @@ contains
             a = ieor(load64(data, k), iand(int(c, int64), 4294967295_int64))
             b = load64(data, k + 8)
             c = ieor(ieor(ieor(ieor(ieor(ieor(ieor( &
-                T15(iand(a, 255_int64)), T14(ibits(a, 8, 8))), T13(ibits(a, 16, 8))), &
-                T12(ibits(a, 24, 8))), T11(ibits(a, 32, 8))), T10(ibits(a, 40, 8))), &
-                T9(ibits(a, 48, 8))), T8(shiftr(a, 56)))
+                T(iand(a, 255_int64), 15), T(ibits(a, 8, 8), 14)), T(ibits(a, 16, 8), 13)), &
+                T(ibits(a, 24, 8), 12)), T(ibits(a, 32, 8), 11)), T(ibits(a, 40, 8), 10)), &
+                T(ibits(a, 48, 8), 9)), T(shiftr(a, 56), 8))
             c = ieor(ieor(ieor(ieor(ieor(ieor(ieor(ieor(c, &
-                T7(iand(b, 255_int64))), T6(ibits(b, 8, 8))), T5(ibits(b, 16, 8))), &
-                T4(ibits(b, 24, 8))), T3(ibits(b, 32, 8))), T2(ibits(b, 40, 8))), &
-                T1(ibits(b, 48, 8))), T0(shiftr(b, 56)))
+                T(iand(b, 255_int64), 7)), T(ibits(b, 8, 8), 6)), T(ibits(b, 16, 8), 5)), &
+                T(ibits(b, 24, 8), 4)), T(ibits(b, 32, 8), 3)), T(ibits(b, 40, 8), 2)), &
+                T(ibits(b, 48, 8), 1)), T(shiftr(b, 56), 0))
         end do
         do k = 16 * (n / 16), n - 1
-            c = ieor(T0(iand(ieor(c, int(data(k), int32)), 255)), shiftr(c, 8))
+            c = ieor(T(iand(ieor(c, int(data(k), int32)), 255), 0), shiftr(c, 8))
         end do
     end function crc_of
 
