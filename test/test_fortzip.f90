@@ -27,15 +27,15 @@ program test_fortzip
     !! level decode, ours of every level are decoded by zlib, checksums agree,
     !! gzip members (with every optional header field) decode, and damaged
     !! streams are refused.
-    use iso_fortran_env, only: int8, int32
+    use iso_fortran_env, only: int8, int32, int64, real64
     use iso_c_binding, only: c_loc, c_associated, c_null_ptr
     use progress_watch, only: watch, seen, calls, last, still, grew
     use fortzip
     use zlib_reference, only: zlib_open, ref_compress, ref_uncompress, ref_crc32, ref_adler32
     implicit none
     integer :: failures, checked, k
-    character(*), parameter :: NAMES(6) = [character(8) :: "empty", "byte", "text", &
-        "random", "runs", "far"]
+    character(*), parameter :: NAMES(8) = [character(8) :: "empty", "byte", "text", &
+        "random", "runs", "far", "field", "periods"]
 
     failures = 0
     checked = 0
@@ -47,6 +47,8 @@ program test_fortzip
     call check_gzip_members()
     call check_damage()
     call check_progress(make_input(4))
+    call check_caller_memory()
+    call check_altered_streams()
     write (*, '(a, i0, a, i0, a)') "fortzip: ", checked, " checks, ", failures, " failures"
     if (failures > 0) error stop 1
 
@@ -88,11 +90,13 @@ contains
 
     function make_input(which) result(data)
         !! Deterministic inputs: empty, one byte, word salad, random bytes, runs
-        !! of few symbols, and random bytes repeated at a distance over 16 KiB.
+        !! of few symbols, random bytes repeated at a distance over 16 KiB, a field
+        !! of real numbers and short periods.
         integer, intent(in) :: which
         integer(int8), allocatable :: data(:)
         character(*), parameter :: WORDS = "plasma field line flux surface torus " // &
             "stellarator coil current pressure gradient drift orbit particle magnetic "
+        real(real64), allocatable :: field(:)
         integer :: state, n, k, run, v
         state = 20261115
         select case (which)
@@ -128,6 +132,27 @@ contains
                 v = mod(next(state), 4)
                 run = 1 + mod(next(state), 300)
                 data(n + 1:min(size(data), n + run)) = int(v, int8)
+                n = n + run
+            end do
+        case (7)
+            ! doubles of a smooth field with their first, second ... bytes
+            ! together, as netCDF writes them: from noise to constant bytes
+            field = [(exp(sin(0.001_real64 * k)), k = 1, 60000)]
+            data = reshape(transpose(reshape(transfer(field, data), [8, size(field)])), [8 * size(field)])
+        case (8)
+            ! copies from distances of 1 to 40, of all lengths up to 300
+            allocate (data(300000))
+            n = 0
+            do while (n < size(data))
+                v = 1 + mod(next(state), 40)
+                run = v + mod(next(state), 300)
+                do k = n + 1, min(size(data), n + run)
+                    if (k <= n + v) then
+                        data(k) = to_byte(next(state))
+                    else
+                        data(k) = data(k - v)
+                    end if
+                end do
                 n = n + run
             end do
         case default
@@ -240,6 +265,95 @@ contains
         z = ref_compress(data, 6)
         raw = z(3:size(z) - 4)
     end function raw_of
+
+    subroutine check_caller_memory()
+        !! Compression and decompression between arrays of the caller, one work
+        !! space for all, into just enough and into too little space.
+        integer(int8), parameter :: MARK = 77
+        type(deflate_work_t) :: work
+        integer(int8), allocatable :: data(:), z(:), back(:)
+        integer(int64) :: n, m
+        integer :: which, level, status
+        do which = 1, 8
+            data = make_input(which)
+            do level = 0, 9, 3
+                m = zlib_bound(size(data, kind=int64))
+                allocate (z(m), back(size(data) + 16))
+                z = MARK
+                back = MARK
+                call zlib_compress_into(data, z(:m), n, status, work, level)
+                call check(status == ZIP_OK .and. n <= m, "compressed into the caller's memory")
+                call zlib_decompress_into(z(:n), back(9:8 + size(data)), m, status)
+                call check(status == ZIP_OK .and. m == size(data), "decompressed into just enough memory")
+                call check(same(back(9:8 + size(data)), data), "the same bytes")
+                call check(all(back(:8) == MARK) .and. all(back(9 + size(data):) == MARK), "nothing around them")
+                if (size(data) > 1) then
+                    back = MARK
+                    call zlib_decompress_into(z(:n), back(9:7 + size(data)), m, status)
+                    call check(status == ZIP_ERR_SPACE, "decompression without space for the last byte")
+                    call check(all(back(8 + size(data):) == MARK), "nothing behind too little memory")
+                    m = n / 2
+                    z = MARK
+                    call zlib_compress_into(data, z(:m), n, status, work, level)
+                    call check(status == ZIP_ERR_SPACE .and. all(z(m + 1:) == MARK), "compression without space")
+                end if
+                deallocate (z, back)
+            end do
+        end do
+        ! every small size: the end of the input is not read in words
+        data = [make_input(8), make_input(3)]
+        do which = 0, 400
+            level = 1 + mod(which, 9)
+            allocate (z(zlib_bound(int(which, int64))))
+            call zlib_compress_into(data(300000 - which / 2 + 1:300000 - which / 2 + which), z, n, status, work, level)
+            call check(ref_uncompress(z(:n), which, back) .and. same(back, &
+                data(300000 - which / 2 + 1:300000 - which / 2 + which)), "size " // str(which))
+            deallocate (z)
+        end do
+    end subroutine check_caller_memory
+
+    subroutine check_altered_streams()
+        !! With one byte changed or some cut off at the end, zlib and fortzip
+        !! accept the same streams, and nothing is written outside the output.
+        integer(int8), parameter :: MARK = 77
+        integer(int8), allocatable :: data(:), good(:), bad(:), back(:), theirs(:)
+        integer(int64) :: n
+        integer :: which, k, state, at, status, accepted, differ, outside
+        logical :: ok
+        state = 4711
+        accepted = 0
+        differ = 0
+        outside = 0
+        do which = 3, 8
+            data = make_input(which)
+            data = data(1:min(size(data), 20000))
+            good = ref_compress(data, 1 + mod(which, 9))
+            allocate (back(size(data) + 600))
+            do k = 1, 400
+                bad = good
+                at = 3 + mod(next(state), size(good) - 2)
+                if (k <= 200) at = 3 + mod(at, 90)      ! the header of the first block
+                bad(at) = to_byte(next(state))
+                if (mod(k, 8) == 0) bad = bad(:max(6, at))
+                back = MARK
+                call zlib_decompress_into(bad, back(301:300 + size(data)), n, status)
+                ok = ref_uncompress(bad, size(data) - 1, theirs)     ! gets one byte more
+                if (all(back(:300) == MARK) .and. all(back(301 + size(data):) == MARK)) then
+                    if (ok .neqv. status == ZIP_OK) differ = differ + 1
+                    if (ok .and. status == ZIP_OK) then
+                        accepted = accepted + 1
+                        if (.not. same(theirs, back(301:300 + n))) differ = differ + 1
+                    end if
+                else
+                    outside = outside + 1
+                end if
+            end do
+            deallocate (back)
+        end do
+        call check(outside == 0, "altered streams write only into the output")
+        call check(differ == 0, "altered streams are accepted as by zlib, wrong: " // str(differ))
+        call check(accepted > 0 .and. accepted < 200, "altered streams, accepted: " // str(accepted))
+    end subroutine check_altered_streams
 
     subroutine check_damage()
         integer(int8), allocatable :: good(:), bad(:), out(:)

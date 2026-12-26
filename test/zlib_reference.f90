@@ -6,6 +6,7 @@ module zlib_reference
     implicit none
     private
     public :: zlib_open, ref_compress, ref_uncompress, ref_crc32, ref_adler32
+    public :: ref_compress_into, ref_uncompress_into
 
     abstract interface
         integer(c_int) function fn_compress2(dest, dest_len, src, src_len, level) bind(C)
@@ -60,30 +61,49 @@ contains
         call c_f_procpointer(dlsym(lib, "adler32" // c_null_char), adler32_c)
     end function zlib_open
 
+    subroutine ref_compress_into(src, level, dst, n)
+        integer(int8), intent(in), target, contiguous :: src(:)
+        integer, intent(in) :: level
+        integer(int8), intent(inout), target, contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer(int8), target :: dummy(1)
+        integer(c_long) :: length
+        dummy = 0
+        length = int(size(dst), c_long)
+        if (compress2(c_loc(dst), length, merge_ptr(src, dummy), int(size(src), c_long), &
+            int(level, c_int)) /= 0) error stop "zlib compress2 failed"
+        n = length
+    end subroutine ref_compress_into
+
+    logical function ref_uncompress_into(src, dst, n) result(ok)
+        integer(int8), intent(in), target, contiguous :: src(:)
+        integer(int8), intent(inout), target, contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer(c_long) :: length
+        length = int(size(dst), c_long)
+        ok = uncompress(c_loc(dst), length, c_loc(src), int(size(src), c_long)) == 0
+        n = length
+    end function ref_uncompress_into
+
     function ref_compress(src, level) result(out)
-        integer(int8), intent(in), target :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer, intent(in) :: level
         integer(int8), allocatable :: out(:)
-        integer(int8), allocatable, target :: buf(:)
-        integer(c_long) :: n
-        integer(int8), target :: dummy(1)
-        n = int(size(src), c_long) + size(src) / 8 + 1024
-        allocate (buf(n))
-        dummy = 0
-        if (compress2(c_loc(buf), n, merge_ptr(src, dummy), int(size(src), c_long), &
-            int(level, c_int)) /= 0) error stop "zlib compress2 failed"
+        integer(int8), allocatable :: buf(:)
+        integer(int64) :: n
+        allocate (buf(size(src) + size(src) / 8 + 1024))
+        call ref_compress_into(src, level, buf, n)
         out = buf(1:n)
     end function ref_compress
 
     logical function ref_uncompress(src, expected_size, out) result(ok)
-        integer(int8), intent(in), target :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer, intent(in) :: expected_size
         integer(int8), allocatable, intent(out) :: out(:)
-        integer(int8), allocatable, target :: buf(:)
-        integer(c_long) :: n
-        n = expected_size + 1
-        allocate (buf(n))
-        ok = uncompress(c_loc(buf), n, c_loc(src), int(size(src), c_long)) == 0
+        integer(int8), allocatable :: buf(:)
+        integer(int64) :: n
+        allocate (buf(expected_size + 1))
+        ok = ref_uncompress_into(src, buf, n)
         out = buf(1:n)
     end function ref_uncompress
 
