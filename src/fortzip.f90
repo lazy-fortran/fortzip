@@ -4,31 +4,44 @@ module fortzip
     use iso_fortran_env, only: int8, int32, int64
     use iso_c_binding, only: c_ptr
     use fortzip_checksum, only: crc32, adler32
-    use fortzip_inflate, only: inflate_raw, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
-        ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
-    use fortzip_deflate, only: deflate_raw
+    use fortzip_inflate, only: inflate_raw, inflate_into, inflate_progress, ZIP_OK, ZIP_ERR_DATA, &
+        ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER, ZIP_ERR_SPACE
+    use fortzip_deflate, only: deflate_raw, deflate_into, deflate_bound, deflate_work_t
     use fortzip_archive, only: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, &
         zip_add, zip_copy, zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
     implicit none
     private
     public :: crc32, adler32, inflate_raw, inflate_progress, deflate_raw
+    public :: inflate_into, deflate_into, deflate_bound, deflate_work_t
+    public :: zlib_compress_into, zlib_decompress_into, zlib_bound
     public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress
-    public :: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
+    public :: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER, &
+        ZIP_ERR_SPACE
     public :: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, zip_add, zip_copy
     public :: zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
 
 contains
 
-    subroutine zlib_compress(src, out, level)
-        !! A zlib stream: header, DEFLATE data, Adler-32 of src (big-endian).
-        integer(int8), intent(in) :: src(:)
-        integer(int8), allocatable, intent(out) :: out(:)
+    pure integer(int64) function zlib_bound(n)
+        !! No stream of zlib_compress_into for `n` bytes is longer.
+        integer(int64), intent(in) :: n
+        zlib_bound = deflate_bound(n) + 6
+    end function zlib_bound
+
+    subroutine zlib_compress_into(src, dst, n, status, work, level)
+        !! A zlib stream of src in the first `n` bytes of the caller's dst:
+        !! header, DEFLATE data, Adler-32 (big-endian). ZIP_ERR_SPACE if it does
+        !! not fit, which size(dst) >= zlib_bound(size(src)) excludes. Only the
+        !! first call with `work` allocates. Threads need a `work` each.
+        integer(int8), intent(in), contiguous :: src(:)
+        integer(int8), intent(inout), contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer, intent(out) :: status
+        type(deflate_work_t), intent(inout) :: work
         integer, intent(in), optional :: level
-        integer(int8), allocatable :: body(:)
         integer :: lvl, flevel, cmf, flg
         lvl = 6
         if (present(level)) lvl = max(0, min(9, level))
-        call deflate_raw(src, body, lvl)
         ! FLEVEL is informative only; it follows zlib's convention.
         flevel = 2
         if (lvl <= 1) flevel = 0
@@ -37,36 +50,81 @@ contains
         cmf = 120
         flg = flevel * 64
         flg = flg + (31 - modulo(cmf * 256 + flg, 31))
-        allocate (out(size(body) + 6))
-        out(1) = to_byte(cmf)
-        out(2) = to_byte(flg)
-        out(3:2 + size(body)) = body
-        out(3 + size(body):6 + size(body)) = be32(adler32(src))
+        n = 0
+        status = ZIP_ERR_SPACE
+        if (size(dst, kind=int64) < 6) return
+        dst(1) = to_byte(cmf)
+        dst(2) = to_byte(flg)
+        call deflate_into(src, dst(3:size(dst, kind=int64) - 4), n, status, work, lvl)
+        if (status /= ZIP_OK) return
+        dst(n + 3:n + 6) = be32(adler32(src))
+        n = n + 6
+    end subroutine zlib_compress_into
+
+    subroutine zlib_decompress_into(src, dst, n, status)
+        !! The content of a zlib stream in the first `n` bytes of the caller's
+        !! dst, with its Adler-32 checked. ZIP_ERR_SPACE if it does not fit.
+        !! Bytes of dst behind it may change. Nothing is allocated.
+        integer(int8), intent(in), contiguous :: src(:)
+        integer(int8), intent(inout), contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer, intent(out) :: status
+        integer(int64) :: used
+        n = 0
+        status = header_status(src)
+        if (status /= ZIP_OK) return
+        call inflate_into(src(3:), dst, n, status, used)
+        if (status /= ZIP_OK) return
+        if (used + 6 > size(src, kind=int64)) then
+            status = ZIP_ERR_TRUNCATED
+        else if (any(src(used + 3:used + 6) /= be32(adler32(dst(1:n))))) then
+            status = ZIP_ERR_CHECKSUM
+        end if
+    end subroutine zlib_decompress_into
+
+    pure integer function header_status(src) result(status)
+        !! Method 8 (deflate), window at most 32 KiB, check bits, no preset dictionary.
+        integer(int8), intent(in) :: src(:)
+        integer :: cmf, flg
+        status = ZIP_ERR_TRUNCATED
+        if (size(src, kind=int64) < 6) return
+        cmf = byte(src(1))
+        flg = byte(src(2))
+        status = ZIP_ERR_HEADER
+        if (iand(cmf, 15) /= 8 .or. ishft(cmf, -4) > 7 .or. modulo(cmf * 256 + flg, 31) /= 0 &
+            .or. iand(flg, 32) /= 0) return
+        status = ZIP_OK
+    end function header_status
+
+    subroutine zlib_compress(src, out, level)
+        !! A zlib stream of src.
+        integer(int8), intent(in), contiguous :: src(:)
+        integer(int8), allocatable, intent(out) :: out(:)
+        integer, intent(in), optional :: level
+        integer(int8), allocatable :: buffer(:)
+        type(deflate_work_t) :: work
+        integer(int64) :: n
+        integer :: status
+        allocate (buffer(zlib_bound(size(src, kind=int64))))
+        call zlib_compress_into(src, buffer, n, status, work, level)
+        allocate (out(n))
+        out(:) = buffer(1:n)
     end subroutine zlib_compress
 
     subroutine zlib_decompress(src, out, status, expected, progress, context)
         !! A zlib stream into out; status ZIP_OK or the first defect found.
         !! `expected`, the size the caller knows, spares growing and copying;
         !! `progress` sees the output as it is made (see inflate_raw).
-        integer(int8), intent(in) :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer, intent(in), optional :: expected
         procedure(inflate_progress), optional :: progress
         type(c_ptr), intent(in), optional :: context
-        integer :: cmf, flg, used
-        if (size(src) < 6) then
+        integer :: used
+        status = header_status(src)
+        if (status /= ZIP_OK) then
             allocate (out(0))
-            status = ZIP_ERR_TRUNCATED
-            return
-        end if
-        cmf = byte(src(1))
-        flg = byte(src(2))
-        ! Method 8 (deflate), window at most 32 KiB, check bits, no preset dictionary.
-        if (iand(cmf, 15) /= 8 .or. ishft(cmf, -4) > 7 .or. modulo(cmf * 256 + flg, 31) /= 0 &
-            .or. iand(flg, 32) /= 0) then
-            allocate (out(0))
-            status = ZIP_ERR_HEADER
             return
         end if
         call inflate_raw(src(3:), out, status, used, expected, progress, context)
@@ -80,7 +138,7 @@ contains
 
     subroutine gzip_compress(src, out, level)
         !! A single-member gzip file without name or time stamp.
-        integer(int8), intent(in) :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(in), optional :: level
         integer(int8), allocatable :: body(:)
@@ -102,7 +160,7 @@ contains
 
     subroutine gzip_decompress(src, out, status)
         !! Every member of a gzip file, concatenated; checks CRC-32 and length.
-        integer(int8), intent(in) :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer(int8), allocatable :: member(:), joined(:)

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Builds and runs the benchmark, with a file to compress as optional argument.
+set -e
+cd "$(dirname "$0")/.."
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
+gfortran ${FFLAGS:--O3} -Isrc -J"$build" src/fortzip_tables.f90 src/fortzip_checksum.f90 src/fortzip_inflate.f90 \
+    src/fortzip_deflate.f90 src/fortzip_archive.f90 src/fortzip.f90 test/zlib_reference.f90 benchmark/benchmark.f90 \
+    -o "$build/benchmark"
+"$build/benchmark" "$@"

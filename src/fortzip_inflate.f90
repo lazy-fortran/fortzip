@@ -1,37 +1,52 @@
 module fortzip_inflate
-    !! DEFLATE decoding (RFC 1951) with table lookup for codes up to FAST_BITS long.
-    use iso_fortran_env, only: int8, int64
+    !! DEFLATE decoding (RFC 1951). One table look-up gives a literal or the
+    !! base, the extra bits and the length of a code. Codes longer than the
+    !! table's index continue in a second table behind it.
+    use iso_fortran_env, only: int8, int32, int64
     use iso_c_binding, only: c_ptr, c_null_ptr
     use fortzip_tables, only: LEN_BASE, LEN_EXTRA, DIST_BASE, DIST_EXTRA, CL_ORDER
     implicit none
     private
-    public :: inflate_raw, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
-        ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER
+    public :: inflate_raw, inflate_into, inflate_progress, ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, &
+        ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER, ZIP_ERR_SPACE
 
     integer, parameter :: ZIP_OK = 0, ZIP_ERR_DATA = 1, ZIP_ERR_TRUNCATED = 2, &
-        ZIP_ERR_CHECKSUM = 3, ZIP_ERR_HEADER = 4
+        ZIP_ERR_CHECKSUM = 3, ZIP_ERR_HEADER = 4, ZIP_ERR_SPACE = 7
 
-    integer, parameter :: FAST_BITS = 10, FAST_SIZE = 2**FAST_BITS
+    logical, parameter :: LITTLE_ENDIAN = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1_int32
 
-    type :: huffman_t
-        !! fast(i): 16 * symbol + code length for the reversed FAST_BITS-bit
-        !! prefix i, 0 when the code is longer (count/symbol decode it then).
-        integer :: fast(0:FAST_SIZE - 1) = 0
-        integer :: count(0:15) = 0
-        integer :: symbol(0:319) = 0
-    end type huffman_t
+    ! An entry holds in bits 0-7 the bits to consume, extra bits included, in
+    ! bits 8-12 the length of the code, then its kind, and from bit 16 on the
+    ! literal as int8, the base value or the start of the second table. The index of
+    ! that one has as many bits as the "extra bits" of its entry say.
+    integer, parameter :: LITERAL = 2**13, OTHER = 2**14, SECOND = 2**15
+    integer, parameter :: INVALID = OTHER, END_OF_BLOCK = OTHER + 2**16
+    integer, parameter :: LIT_BITS = 11, DIST_BITS = 8, CL_BITS = 7
+    ! Largest tables of 288, 32 and 19 codes of at most 15 and 7 bits (zlib's
+    ! examples/enough.c), rounded up
+    integer, parameter :: LIT_SIZE = 2400, DIST_SIZE = 512, CL_SIZE = 128
+    ! In the fast loop a match may write 15 bytes behind its end, after 3 literals.
+    integer(int64), parameter :: OUT_MARGIN = 3 + 258 + 16, IN_MARGIN = 24
 
-    type :: reader_t
-        integer :: pos = 1 ! next byte of the input
-        integer(int64) :: buf = 0 ! bits not yet consumed, lowest first
-        integer :: nbits = 0
-        integer :: pad = 0 ! zero bytes added past the end of the input
-        integer :: status = ZIP_OK
-        integer(int8), allocatable :: out(:)
-        integer :: n = 0
-        ! the output stays where it is (another thread reads it): no growing
-        logical :: fixed = .false.
-    end type reader_t
+    integer :: i_
+    integer(int32), parameter :: LIT_ENTRY(0:287) = [(LITERAL + 65536 * (i_ - 2 * iand(i_, 128)), i_ = 0, 255), END_OF_BLOCK, &
+        (shiftl(LEN_BASE(i_), 16) + LEN_EXTRA(i_), i_ = 0, 28), INVALID, INVALID]
+    integer(int32), parameter :: DIST_ENTRY(0:31) = [(shiftl(DIST_BASE(i_), 16) + DIST_EXTRA(i_), i_ = 0, 29), &
+        INVALID, INVALID]
+    integer(int32), parameter :: CL_ENTRY(0:18) = [(shiftl(i_, 16), i_ = 0, 18)]
+
+    type :: state_t
+        integer(int64) :: pos = 0      ! bytes taken from the input, zeros behind its end included
+        integer(int64) :: bits = 0     ! not consumed yet, lowest first
+        integer :: count = 0           ! how many of them are valid
+        integer(int64) :: n = 0        ! bytes of output
+        logical :: last = .false.
+    end type state_t
+
+    type :: tables_t
+        integer(int32) :: lit(0:LIT_SIZE - 1), dist(0:DIST_SIZE - 1)
+        logical :: fixed = .false.     ! they hold the fixed codes
+    end type tables_t
 
     abstract interface
         subroutine inflate_progress(out, n, context)
@@ -47,6 +62,26 @@ module fortzip_inflate
 
 contains
 
+    subroutine inflate_into(src, dst, n, status, used)
+        !! Raw DEFLATE data in src into the caller's dst, of which the first `n`
+        !! bytes hold the result. ZIP_ERR_SPACE if it does not fit. Bytes of dst
+        !! behind the result may change. Nothing is allocated. `used` is the
+        !! number of input bytes the stream occupied.
+        integer(int8), intent(in), contiguous :: src(:)
+        integer(int8), intent(inout), contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer, intent(out) :: status
+        integer(int64), intent(out), optional :: used
+        type(state_t) :: s
+        type(tables_t) :: t
+        status = ZIP_OK
+        do while (status == ZIP_OK .and. .not. s%last)
+            call block(src, size(src, kind=int64), dst, size(dst, kind=int64), s, t, status)
+        end do
+        n = s%n
+        if (present(used)) used = consumed(s)
+    end subroutine inflate_into
+
     subroutine inflate_raw(src, out, status, used, expected, progress, context)
         !! Raw DEFLATE data in src into out (exactly sized). `used` is the number
         !! of input bytes the stream occupied, for the framing that follows it.
@@ -54,374 +89,481 @@ contains
         !! With `progress` (and `expected`) the output never moves, so the
         !! callback may hand it to a thread that reads what is final; more
         !! output than expected is then ZIP_ERR_DATA.
-        integer(int8), intent(in) :: src(:)
+        integer(int8), intent(in), contiguous :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer, intent(out), optional :: used
         integer, intent(in), optional :: expected
         procedure(inflate_progress), optional :: progress
         type(c_ptr), intent(in), optional :: context
-        type(reader_t), target :: r
+        type(state_t) :: s, before
+        type(tables_t) :: t
         type(c_ptr) :: ctx
-        integer :: last, kind
-        r%fixed = present(progress) .and. present(expected)
+        integer(int8), allocatable, target :: buffer(:)
+        integer(int8), allocatable :: grown(:)
+        logical :: moves
+        moves = .not. (present(progress) .and. present(expected))
         ctx = c_null_ptr
         if (present(context)) ctx = context
         if (present(expected)) then
             ! no more than DEFLATE can expand to (258 bytes from two bits)
-            allocate (r%out(max(1, min(expected, int(min(1032_int64 * size(src) + 64, &
-                int(huge(1), int64)))))))
+            allocate (buffer(max(1_int64, min(int(expected, int64), 1032_int64 * size(src) + 64))))
         else
-            allocate (r%out(max(4096, 4 * size(src))))
+            allocate (buffer(max(4096_int64, 4 * size(src, kind=int64))))
         end if
         do
-            last = getbits(r, src, 1)
-            kind = getbits(r, src, 2)
-            if (r%status /= ZIP_OK) exit
-            select case (kind)
-            case (0)
-                call stored(r, src)
-            case (1)
-                call fixed(r, src)
-            case (2)
-                call dynamic(r, src)
-            case default
-                r%status = ZIP_ERR_DATA
-            end select
-            if (r%status /= ZIP_OK) exit
-            if (present(progress)) call progress(r%out, r%n, ctx)
-            if (last == 1) exit
+            before = s
+            call block(src, size(src, kind=int64), buffer, size(buffer, kind=int64), s, t, status)
+            if (status == ZIP_ERR_SPACE) then
+                if (.not. moves) then
+                    status = ZIP_ERR_DATA
+                    exit
+                end if
+                ! the block once more, with more space
+                s = before
+                allocate (grown(2 * size(buffer, kind=int64)))
+                grown(1:s%n) = buffer(1:s%n)
+                call move_alloc(grown, buffer)
+                cycle
+            end if
+            if (status /= ZIP_OK) exit
+            if (present(progress)) call progress(buffer, int(s%n), ctx)
+            if (s%last) exit
         end do
-        status = r%status
-        ! Bytes whose bits were consumed, the last one only partly.
-        if (present(used)) used = min(size(src), (8 * (r%pos - 1 + r%pad) - r%nbits + 7) / 8)
-        if (r%n == size(r%out)) then
-            call move_alloc(r%out, out)
+        if (present(used)) used = int(min(size(src, kind=int64), consumed(s)))
+        if (s%n == size(buffer, kind=int64)) then
+            call move_alloc(buffer, out)
         else
-            out = r%out(1:r%n)
+            allocate (out(s%n))
+            out(:) = buffer(1:s%n)
         end if
     end subroutine inflate_raw
 
+    pure integer(int64) function consumed(s)
+        !! Input bytes whose bits were consumed, the last one only partly.
+        type(state_t), intent(in) :: s
+        consumed = s%pos - s%count / 8
+    end function consumed
+
+    subroutine block(src, n_src, dst, room, s, t, status)
+        integer(int64), intent(in) :: n_src, room
+        integer(int8), intent(in) :: src(0:n_src - 1)
+        integer(int8), intent(inout) :: dst(0:room - 1)
+        type(state_t), intent(inout) :: s
+        type(tables_t), intent(inout) :: t
+        integer, intent(out) :: status
+        integer :: kind
+        call refill(src, n_src, s)
+        s%last = take(s, 1) == 1
+        kind = take(s, 2)
+        status = ZIP_OK
+        select case (kind)
+        case (0)
+            call stored(src, n_src, dst, room, s, status)
+        case (1)
+            if (.not. t%fixed) call fixed_tables(t)
+            call codes(src, n_src, dst, room, s, t%lit, t%dist, status)
+        case (2)
+            call dynamic_tables(src, n_src, s, t, status)
+            if (status == ZIP_OK) call codes(src, n_src, dst, room, s, t%lit, t%dist, status)
+        case default
+            status = ZIP_ERR_DATA
+        end select
+        ! Zeros behind the end of the input were used: it was cut short.
+        if (consumed(s) > n_src) status = ZIP_ERR_TRUNCATED
+    end subroutine block
+
     ! --- bits ---------------------------------------------------------------
 
-    subroutine refill(r, src, need)
-        !! At least `need` (<= 56) bits in the buffer; zeros past the input's end.
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        integer, intent(in) :: need
-        integer(int64) :: b
-        do while (r%nbits < need)
-            if (r%pos <= size(src)) then
-                b = iand(int(src(r%pos), int64), 255_int64)
-                r%pos = r%pos + 1
-            else
-                b = 0
-                r%pad = r%pad + 1
-            end if
-            r%buf = ior(r%buf, ishft(b, r%nbits))
-            r%nbits = r%nbits + 8
+    pure subroutine refill(src, n_src, s)
+        !! At least 56 bits, zeros behind the end of the input.
+        integer(int64), intent(in) :: n_src
+        integer(int8), intent(in) :: src(0:n_src - 1)
+        type(state_t), intent(inout) :: s
+        do while (s%count < 56)
+            if (s%pos < n_src) s%bits = ior(s%bits, shiftl(iand(int(src(s%pos), int64), 255_int64), s%count))
+            s%pos = s%pos + 1
+            s%count = s%count + 8
         end do
     end subroutine refill
 
-    subroutine consume(r, n)
-        type(reader_t), intent(inout) :: r
+    integer function take(s, n) result(v)
+        type(state_t), intent(inout) :: s
         integer, intent(in) :: n
-        r%buf = ishft(r%buf, -n)
-        r%nbits = r%nbits - n
-        ! Consumed bits that came from the zero padding: the input was cut short.
-        if (8 * r%pad > r%nbits) then
-            if (r%status == ZIP_OK) r%status = ZIP_ERR_TRUNCATED
-        end if
-    end subroutine consume
-
-    integer function getbits(r, src, n) result(v)
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        integer, intent(in) :: n
-        if (n == 0) then
-            v = 0
-            return
-        end if
-        call refill(r, src, n)
-        v = int(iand(r%buf, ishft(1_int64, n) - 1))
-        call consume(r, n)
-    end function getbits
-
-    integer function decode(r, src, h) result(sym)
-        !! Next symbol of code h, or -1 for an invalid code.
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        type(huffman_t), intent(in) :: h
-        integer :: entry, code, first, index, len, cnt, peek
-        call refill(r, src, 15)
-        entry = h%fast(int(iand(r%buf, int(FAST_SIZE - 1, int64))))
-        if (entry /= 0) then
-            sym = ishft(entry, -4)
-            call consume(r, iand(entry, 15))
-            return
-        end if
-        ! Longer code: walk the canonical code one bit at a time (as in zlib's puff).
-        peek = int(iand(r%buf, 32767_int64))
-        code = 0
-        first = 0
-        index = 0
-        do len = 1, 15
-            code = ior(code, iand(ishft(peek, -(len - 1)), 1))
-            cnt = h%count(len)
-            if (code - cnt < first) then
-                sym = h%symbol(index + (code - first))
-                call consume(r, len)
-                return
-            end if
-            index = index + cnt
-            first = ishft(first + cnt, 1)
-            code = ishft(code, 1)
-        end do
-        sym = -1
-        r%status = ZIP_ERR_DATA
-    end function decode
-
-    ! --- output -------------------------------------------------------------
-
-    subroutine reserve(r, extra)
-        type(reader_t), intent(inout) :: r
-        integer, intent(in) :: extra
-        integer(int8), allocatable :: grown(:)
-        if (r%n + extra <= size(r%out)) return
-        if (r%fixed) then
-            r%status = ZIP_ERR_DATA
-            return
-        end if
-        allocate (grown(max(2 * size(r%out), r%n + extra)))
-        grown(1:r%n) = r%out(1:r%n)
-        call move_alloc(grown, r%out)
-    end subroutine reserve
+        v = int(ibits(s%bits, 0, n))
+        s%bits = shiftr(s%bits, n)
+        s%count = s%count - n
+    end function take
 
     ! --- blocks -------------------------------------------------------------
 
-    subroutine stored(r, src)
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        integer :: length, nlength, k
-        call consume(r, iand(r%nbits, 7))
-        length = getbits(r, src, 16)
-        nlength = getbits(r, src, 16)
-        if (r%status /= ZIP_OK) return
-        if (ieor(length, nlength) /= 65535) then
-            r%status = ZIP_ERR_DATA
-            return
+    subroutine stored(src, n_src, dst, room, s, status)
+        integer(int64), intent(in) :: n_src, room
+        integer(int8), intent(in) :: src(0:n_src - 1)
+        integer(int8), intent(inout) :: dst(0:room - 1)
+        type(state_t), intent(inout) :: s
+        integer, intent(inout) :: status
+        integer :: length, check
+        length = take(s, iand(s%count, 7))      ! the rest of the byte
+        call refill(src, n_src, s)
+        length = take(s, 16)
+        check = take(s, 16)
+        ! whole bytes in the bit buffer go back
+        s%pos = consumed(s)
+        s%bits = 0
+        s%count = 0
+        if (s%pos + length > n_src) then
+            status = ZIP_ERR_TRUNCATED
+        else if (ieor(length, check) /= 65535) then
+            status = ZIP_ERR_DATA
+        else if (s%n + length > room) then
+            status = ZIP_ERR_SPACE
+        else
+            dst(s%n:s%n + length - 1) = src(s%pos:s%pos + length - 1)
+            s%pos = s%pos + length
+            s%n = s%n + length
         end if
-        call reserve(r, length)
-        if (r%status /= ZIP_OK) return
-        ! Whole bytes still in the bit buffer come first, then the input itself.
-        k = 0
-        do while (k < length .and. r%nbits >= 8)
-            r%out(r%n + k + 1) = to_byte(getbits(r, src, 8))
-            k = k + 1
-        end do
-        if (length - k > size(src) - r%pos + 1) then
-            r%status = ZIP_ERR_TRUNCATED
-            return
-        end if
-        r%out(r%n + k + 1:r%n + length) = src(r%pos:r%pos + length - k - 1)
-        r%pos = r%pos + length - k
-        r%n = r%n + length
     end subroutine stored
 
-    subroutine fixed(r, src)
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        ! built for each block, not kept, so that threads share no state
-        type(huffman_t) :: lit, dist
-        integer :: lengths(0:287)
+    subroutine fixed_tables(t)
+        type(tables_t), intent(inout) :: t
+        integer(int8) :: lengths(0:287)
+        logical :: ok
         lengths(0:143) = 8
         lengths(144:255) = 9
         lengths(256:279) = 7
         lengths(280:287) = 8
-        if (.not. build(lit, lengths, 288)) continue
-        lengths(0:29) = 5
-        if (.not. build(dist, lengths, 30)) continue
-        call codes(r, src, lit, dist)
-    end subroutine fixed
+        call build(t%lit, LIT_BITS, lengths, LIT_ENTRY, ok)
+        lengths(0:31) = 5
+        call build(t%dist, DIST_BITS, lengths(0:31), DIST_ENTRY, ok)
+        t%fixed = .true.
+    end subroutine fixed_tables
 
-    subroutine dynamic(r, src)
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        type(huffman_t) :: lencode, lit, dist
-        integer :: nlen, ndist, ncode, k, sym, rep, prev, lengths(0:319)
-        nlen = getbits(r, src, 5) + 257
-        ndist = getbits(r, src, 5) + 1
-        ncode = getbits(r, src, 4) + 4
-        if (nlen > 286 .or. ndist > 30) then
-            r%status = ZIP_ERR_DATA
-            return
-        end if
-        lengths = 0
-        do k = 1, ncode
-            lengths(CL_ORDER(k)) = getbits(r, src, 3)
+    subroutine dynamic_tables(src, n_src, s, t, status)
+        integer(int64), intent(in) :: n_src
+        integer(int8), intent(in) :: src(0:n_src - 1)
+        type(state_t), intent(inout) :: s
+        type(tables_t), intent(inout) :: t
+        integer, intent(inout) :: status
+        integer(int32) :: table(0:CL_SIZE - 1), entry
+        integer(int8) :: lengths(0:319), value
+        integer :: n_lit, n_dist, n_code, k, rep, sym
+        logical :: ok
+        t%fixed = .false.
+        status = ZIP_ERR_DATA
+        call refill(src, n_src, s)
+        n_lit = take(s, 5) + 257
+        n_dist = take(s, 5) + 1
+        n_code = take(s, 4) + 4
+        if (n_lit > 286 .or. n_dist > 30) return
+        lengths(0:18) = 0
+        do k = 1, n_code
+            if (s%count < 3) call refill(src, n_src, s)
+            lengths(CL_ORDER(k)) = int(take(s, 3), int8)
         end do
-        if (.not. build(lencode, lengths, 19)) then
-            r%status = ZIP_ERR_DATA
-            return
-        end if
-        lengths = 0
+        call build(table, CL_BITS, lengths(0:18), CL_ENTRY, ok)
+        if (.not. ok) return
         k = 0
-        do while (k < nlen + ndist)
-            sym = decode(r, src, lencode)
-            if (r%status /= ZIP_OK) return
+        do while (k < n_lit + n_dist)
+            if (s%count < 14) call refill(src, n_src, s)
+            entry = table(ibits(s%bits, 0, CL_BITS))
+            if (iand(entry, OTHER) /= 0) return
+            rep = take(s, iand(entry, 255))     ! drops the code
+            sym = shiftr(entry, 16)
             if (sym < 16) then
-                lengths(k) = sym
+                lengths(k) = int(sym, int8)
                 k = k + 1
                 cycle
             end if
-            prev = 0
+            value = 0
             select case (sym)
             case (16)
-                if (k == 0) then
-                    r%status = ZIP_ERR_DATA
-                    return
-                end if
-                prev = lengths(k - 1)
-                rep = 3 + getbits(r, src, 2)
+                if (k == 0) return
+                value = lengths(k - 1)
+                rep = 3 + take(s, 2)
             case (17)
-                rep = 3 + getbits(r, src, 3)
+                rep = 3 + take(s, 3)
             case default
-                rep = 11 + getbits(r, src, 7)
+                rep = 11 + take(s, 7)
             end select
-            if (k + rep > nlen + ndist) then
-                r%status = ZIP_ERR_DATA
-                return
-            end if
-            lengths(k:k + rep - 1) = prev
+            if (k + rep > n_lit + n_dist) return
+            lengths(k:k + rep - 1) = value
             k = k + rep
         end do
-        if (lengths(256) == 0) then
-            r%status = ZIP_ERR_DATA
-            return
-        end if
-        if (.not. build(lit, lengths(0:nlen - 1), nlen)) r%status = ZIP_ERR_DATA
-        if (.not. build(dist, lengths(nlen:nlen + ndist - 1), ndist)) r%status = ZIP_ERR_DATA
-        if (r%status /= ZIP_OK) return
-        call codes(r, src, lit, dist)
-    end subroutine dynamic
+        if (lengths(256) == 0) return
+        call build(t%lit, LIT_BITS, lengths(0:n_lit - 1), LIT_ENTRY, ok)
+        if (.not. ok) return
+        call build(t%dist, DIST_BITS, lengths(n_lit:n_lit + n_dist - 1), DIST_ENTRY, ok)
+        if (ok) status = ZIP_OK
+    end subroutine dynamic_tables
 
-    subroutine codes(r, src, lit, dist)
-        type(reader_t), intent(inout) :: r
-        integer(int8), intent(in) :: src(:)
-        type(huffman_t), intent(in) :: lit, dist
-        integer :: sym, length, d, k
-        do
-            sym = decode(r, src, lit)
-            if (r%status /= ZIP_OK) return
-            if (sym < 256) then
-                if (r%n == size(r%out)) then
-                    call reserve(r, 1)
-                    if (r%status /= ZIP_OK) return
+    subroutine codes(src, n_src, dst, room, s, lit, dist, status)
+        !! The symbols of a block. The first loop needs no check of the input or
+        !! the output, since it stops before their ends. The second one goes on
+        !! with all checks.
+        integer(int64), intent(in) :: n_src, room
+        integer(int8), intent(in) :: src(0:n_src - 1)
+        integer(int8), intent(inout) :: dst(0:room - 1)
+        type(state_t), intent(inout) :: s
+        integer(int32), intent(in) :: lit(0:LIT_SIZE - 1), dist(0:DIST_SIZE - 1)
+        integer, intent(inout) :: status
+        integer(int64), parameter :: LIT_MASK = 2**LIT_BITS - 1, DIST_MASK = 2**DIST_BITS - 1
+        integer(int64) :: pos, bits, n, length, distance, k, word
+        integer(int32) :: entry
+        integer :: count
+        logical :: done
+
+        pos = s%pos
+        bits = s%bits
+        count = s%count
+        n = s%n
+        done = .false.
+        fast: do while (pos <= n_src - IN_MARGIN .and. n <= room - OUT_MARGIN)
+            bits = ior(bits, shiftl(load64(src, pos), iand(count, 63)))
+            pos = pos + shiftr(63 - count, 3)
+            count = ior(count, 56)
+            entry = lit(iand(bits, LIT_MASK))
+            if (iand(entry, LITERAL) /= 0) then
+                ! three literals of the first table need 33 bits
+                bits = shiftr(bits, iand(entry, 63))
+                count = count - iand(entry, 255)
+                dst(n) = int(shifta(entry, 16), int8)
+                n = n + 1
+                entry = lit(iand(bits, LIT_MASK))
+                if (iand(entry, LITERAL) /= 0) then
+                    bits = shiftr(bits, iand(entry, 63))
+                    count = count - iand(entry, 255)
+                    dst(n) = int(shifta(entry, 16), int8)
+                    n = n + 1
+                    entry = lit(iand(bits, LIT_MASK))
+                    if (iand(entry, LITERAL) /= 0) then
+                        bits = shiftr(bits, iand(entry, 63))
+                        count = count - iand(entry, 255)
+                        dst(n) = int(shifta(entry, 16), int8)
+                        n = n + 1
+                        cycle fast
+                    end if
                 end if
-                r%n = r%n + 1
-                r%out(r%n) = to_byte(sym)
-            else if (sym == 256) then
-                return
-            else
-                sym = sym - 257
-                if (sym >= 29) then
-                    r%status = ZIP_ERR_DATA
-                    return
+                if (count < 48) then
+                    bits = ior(bits, shiftl(load64(src, pos), iand(count, 63)))
+                    pos = pos + shiftr(63 - count, 3)
+                    count = ior(count, 56)
                 end if
-                length = LEN_BASE(sym) + getbits(r, src, LEN_EXTRA(sym))
-                sym = decode(r, src, dist)
-                if (r%status /= ZIP_OK) return
-                if (sym >= 30) then
-                    r%status = ZIP_ERR_DATA
-                    return
-                end if
-                d = DIST_BASE(sym) + getbits(r, src, DIST_EXTRA(sym))
-                if (d > r%n) then
-                    r%status = ZIP_ERR_DATA
-                    return
-                end if
-                if (r%n + length > size(r%out)) then
-                    call reserve(r, length)
-                    if (r%status /= ZIP_OK) return
-                end if
-                if (d >= length) then
-                    r%out(r%n + 1:r%n + length) = r%out(r%n + 1 - d:r%n + length - d)
-                else
-                    ! Byte by byte: the match overlaps the bytes it is producing.
-                    do k = r%n + 1, r%n + length
-                        r%out(k) = r%out(k - d)
-                    end do
-                end if
-                r%n = r%n + length
             end if
+            if (iand(entry, OTHER + SECOND) /= 0) then
+                if (iand(entry, SECOND) /= 0) entry = lit(shiftr(entry, 16) + ibits(bits, LIT_BITS, iand(entry, 15)))
+                if (iand(entry, LITERAL) /= 0) then
+                    bits = shiftr(bits, iand(entry, 63))
+                    count = count - iand(entry, 255)
+                    dst(n) = int(shifta(entry, 16), int8)
+                    n = n + 1
+                    cycle fast
+                end if
+                if (iand(entry, OTHER) /= 0) then
+                    if (entry < END_OF_BLOCK) then
+                        status = ZIP_ERR_DATA
+                    else
+                        bits = shiftr(bits, iand(entry, 63))
+                        count = count - iand(entry, 255)
+                    end if
+                    done = .true.
+                    exit fast
+                end if
+            end if
+            ! length and distance with their extra bits, at most 48
+            word = shiftr(iand(bits, shiftl(1_int64, iand(entry, 63)) - 1), iand(shiftr(entry, 8), 31))
+            length = shiftr(entry, 16) + word
+            bits = shiftr(bits, iand(entry, 63))
+            count = count - iand(entry, 255)
+            entry = dist(iand(bits, DIST_MASK))
+            if (iand(entry, SECOND) /= 0) entry = dist(shiftr(entry, 16) + ibits(bits, DIST_BITS, iand(entry, 15)))
+            word = shiftr(iand(bits, shiftl(1_int64, iand(entry, 63)) - 1), iand(shiftr(entry, 8), 31))
+            distance = shiftr(entry, 16) + word
+            bits = shiftr(bits, iand(entry, 63))
+            count = count - iand(entry, 255)
+            if (distance > n .or. distance == 0) then
+                status = ZIP_ERR_DATA
+                done = .true.
+                exit fast
+            end if
+            k = n
+            n = n + length
+            if (distance >= 16) then
+                dst(k:k + 15) = transfer(dst(k - distance:k - distance + 15), 0_int8, 16)
+                k = k + 16
+                do while (k < n)
+                    dst(k:k + 15) = transfer(dst(k - distance:k - distance + 15), 0_int8, 16)
+                    k = k + 16
+                end do
+            else if (distance >= 8) then
+                do
+                    call store64(dst, k, load64(dst, k - distance))
+                    k = k + 8
+                    if (k >= n) exit
+                end do
+            else if (distance == 1) then
+                word = iand(int(dst(k - 1), int64), 255_int64)
+                word = ior(word, shiftl(word, 8))
+                word = ior(word, shiftl(word, 16))
+                word = ior(word, shiftl(word, 32))
+                do
+                    call store64(dst, k, word)
+                    call store64(dst, k + 8, word)
+                    k = k + 16
+                    if (k >= n) exit
+                end do
+            else
+                ! each step repeats the period once and writes beyond it
+                do
+                    call store64(dst, k, load64(dst, k - distance))
+                    k = k + distance
+                    if (k >= n) exit
+                end do
+            end if
+        end do fast
+
+        s%pos = pos
+        s%bits = iand(bits, not(shiftl(-1_int64, iand(count, 63))))     ! the rest is loaded again
+        s%count = count
+        s%n = n
+        if (done) return
+
+        do
+            call refill(src, n_src, s)
+            entry = lit(iand(s%bits, LIT_MASK))
+            if (iand(entry, SECOND) /= 0) entry = lit(shiftr(entry, 16) + ibits(s%bits, LIT_BITS, iand(entry, 15)))
+            if (entry >= END_OF_BLOCK .and. iand(entry, OTHER) /= 0) then
+                k = take(s, iand(entry, 255))
+                return
+            end if
+            if (iand(entry, OTHER) /= 0) then
+                status = ZIP_ERR_DATA
+                return
+            end if
+            word = ibits(s%bits, 0, iand(entry, 255))
+            k = take(s, iand(entry, 255))
+            if (consumed(s) > n_src) return         ! truncated
+            if (iand(entry, LITERAL) /= 0) then
+                if (s%n == room) then
+                    status = ZIP_ERR_SPACE
+                    return
+                end if
+                dst(s%n) = int(shifta(entry, 16), int8)
+                s%n = s%n + 1
+                cycle
+            end if
+            length = shiftr(entry, 16) + shiftr(word, iand(shiftr(entry, 8), 31))
+            entry = dist(iand(s%bits, DIST_MASK))
+            if (iand(entry, SECOND) /= 0) entry = dist(shiftr(entry, 16) + ibits(s%bits, DIST_BITS, iand(entry, 15)))
+            word = ibits(s%bits, 0, iand(entry, 255))
+            k = take(s, iand(entry, 255))
+            if (consumed(s) > n_src) return
+            distance = shiftr(entry, 16) + shiftr(word, iand(shiftr(entry, 8), 31))
+            if (iand(entry, OTHER) /= 0 .or. distance > s%n) then
+                status = ZIP_ERR_DATA
+                return
+            end if
+            if (s%n + length > room) then
+                status = ZIP_ERR_SPACE
+                return
+            end if
+            do k = s%n, s%n + length - 1
+                dst(k) = dst(k - distance)
+            end do
+            s%n = s%n + length
         end do
     end subroutine codes
 
-    logical function build(h, lengths, n) result(ok)
-        !! Canonical code from code lengths; false for an over-subscribed set.
-        !! Incomplete sets are accepted (a single code of length 1 is legal).
-        type(huffman_t), intent(out) :: h
-        integer, intent(in) :: lengths(0:), n
-        integer :: offs(0:15), next_code(0:16), k, len, code, rev, step, left
-        h%count = 0
-        do k = 0, n - 1
-            h%count(lengths(k)) = h%count(lengths(k)) + 1
+    ! --- tables -------------------------------------------------------------
+
+    subroutine build(table, index_bits, lengths, entries, ok)
+        !! The table of the canonical code with these lengths. False for an
+        !! over-subscribed set. Places without a code are INVALID, since a
+        !! single code of length 1 is legal.
+        integer(int32), intent(out) :: table(0:)
+        integer, intent(in) :: index_bits
+        integer(int8), intent(in) :: lengths(0:)
+        integer(int32), intent(in) :: entries(0:)
+        logical, intent(out) :: ok
+        integer :: count(0:15), first(0:16), sorted(0:287), k, len, code, left, step, extra, start, &
+            sub_bits, prefix, next, used
+        integer(int32) :: entry
+        count = 0
+        do k = 0, size(lengths) - 1
+            count(lengths(k)) = count(lengths(k)) + 1
         end do
-        h%count(0) = 0
+        count(0) = 0
         left = 1
+        first(1) = 0
+        ok = .false.
         do len = 1, 15
-            left = 2 * left - h%count(len)
-            if (left < 0) then
-                ok = .false.
-                return
-            end if
-        end do
-        offs(1) = 0
-        do len = 1, 14
-            offs(len + 1) = offs(len) + h%count(len)
-        end do
-        do k = 0, n - 1
-            if (lengths(k) /= 0) then
-                h%symbol(offs(lengths(k))) = k
-                offs(lengths(k)) = offs(lengths(k)) + 1
-            end if
-        end do
-        ! Canonical codes, entered bit-reversed into the lookup table.
-        code = 0
-        next_code(0) = 0
-        do len = 1, 15
-            code = ishft(code + h%count(len - 1), 1)
-            next_code(len) = code
-        end do
-        next_code(0) = 0
-        do k = 0, n - 1
-            len = lengths(k)
-            if (len == 0) cycle
-            code = next_code(len)
-            next_code(len) = code + 1
-            if (len > FAST_BITS) cycle
-            rev = reverse(code, len)
-            step = ishft(1, len)
-            do while (rev < FAST_SIZE)
-                h%fast(rev) = 16 * k + len
-                rev = rev + step
-            end do
+            left = 2 * left - count(len)
+            if (left < 0) return
+            first(len + 1) = first(len) + count(len)
         end do
         ok = .true.
-    end function build
-
-    pure integer(int8) function to_byte(v)
-        integer, intent(in) :: v
-        to_byte = int(v - 256 * (v / 128), int8)
-    end function to_byte
-
-    pure integer function reverse(code, len) result(rev)
-        integer, intent(in) :: code, len
-        integer :: k
-        rev = 0
-        do k = 0, len - 1
-            rev = ior(ishft(rev, 1), iand(ishft(code, -k), 1))
+        do k = 0, size(lengths) - 1
+            if (lengths(k) == 0) cycle
+            sorted(first(lengths(k))) = k
+            first(lengths(k)) = first(lengths(k)) + 1
         end do
-    end function reverse
+        if (left > 0) table(0:2**index_bits - 1) = INVALID
+
+        code = 0                                ! bit-reversed, as it arrives
+        next = 2**index_bits                    ! end of the tables so far
+        prefix = -1
+        start = 0
+        sub_bits = 0
+        k = 0
+        do len = 1, 15
+            do used = 1, count(len)
+                entry = entries(sorted(k))
+                k = k + 1
+                extra = iand(entry, 255)
+                if (len <= index_bits) then
+                    entry = entry + len + shiftl(len, 8)
+                    do step = code, 2**index_bits - 1, 2**len
+                        table(step) = entry
+                    end do
+                else
+                    if (iand(code, 2**index_bits - 1) /= prefix) then
+                        ! a second table for all longer codes with this beginning
+                        prefix = iand(code, 2**index_bits - 1)
+                        start = next
+                        sub_bits = room_for(len, count(len) - used + 1)
+                        next = start + 2**sub_bits
+                        table(start:next - 1) = INVALID
+                        table(prefix) = SECOND + shiftl(start, 16) + sub_bits
+                    end if
+                    entry = entry + len + shiftl(len, 8)
+                    do step = shiftr(code, index_bits), 2**sub_bits - 1, 2**(len - index_bits)
+                        table(start + step) = entry
+                    end do
+                end if
+                ! the next code of this length: add one from the other end
+                step = shiftl(1, len - 1)
+                do while (iand(code, step) /= 0)
+                    code = ieor(code, step)
+                    step = shiftr(step, 1)
+                end do
+                code = ior(code, step)
+            end do
+        end do
+    contains
+        pure integer function room_for(len, here)
+            !! Index bits of the second table that starts with codes of length
+            !! `len`, of which `here` are left.
+            integer, intent(in) :: len, here
+            integer :: filled
+            room_for = len - index_bits
+            filled = here
+            do while (filled < 2**room_for .and. index_bits + room_for < 15)
+                room_for = room_for + 1
+                filled = 2 * filled + count(index_bits + room_for)
+            end do
+        end function room_for
+    end subroutine build
+
+    include "fortzip_memory.inc"
 
 end module fortzip_inflate
