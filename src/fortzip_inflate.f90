@@ -327,19 +327,19 @@ contains
                 ! three literals of the first table need 33 bits
                 bits = shiftr(bits, iand(entry, 63))
                 count = count - iand(entry, 255)
-                dst(n) = int(shifta(entry, 16), int8)
+                dst(n) = int(shiftr(entry, 16), int8)
                 n = n + 1
                 entry = lit(iand(bits, LIT_MASK))
                 if (iand(entry, LITERAL) /= 0) then
                     bits = shiftr(bits, iand(entry, 63))
                     count = count - iand(entry, 255)
-                    dst(n) = int(shifta(entry, 16), int8)
+                    dst(n) = int(shiftr(entry, 16), int8)
                     n = n + 1
                     entry = lit(iand(bits, LIT_MASK))
                     if (iand(entry, LITERAL) /= 0) then
                         bits = shiftr(bits, iand(entry, 63))
                         count = count - iand(entry, 255)
-                        dst(n) = int(shifta(entry, 16), int8)
+                        dst(n) = int(shiftr(entry, 16), int8)
                         n = n + 1
                         cycle fast
                     end if
@@ -355,7 +355,7 @@ contains
                 if (iand(entry, LITERAL) /= 0) then
                     bits = shiftr(bits, iand(entry, 63))
                     count = count - iand(entry, 255)
-                    dst(n) = int(shifta(entry, 16), int8)
+                    dst(n) = int(shiftr(entry, 16), int8)
                     n = n + 1
                     cycle fast
                 end if
@@ -448,7 +448,7 @@ contains
                     status = ZIP_ERR_SPACE
                     return
                 end if
-                dst(s%n) = int(shifta(entry, 16), int8)
+                dst(s%n) = int(shiftr(entry, 16), int8)
                 s%n = s%n + 1
                 cycle
             end if
