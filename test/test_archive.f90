@@ -4,7 +4,7 @@ program test_archive
     !! descriptors), ours pass `unzip -t`, an archive whose entries are all
     !! copied is byte-identical to the original, a replaced entry leaves the
     !! other entries' bytes alone, and a damaged entry fails its CRC check.
-    use iso_fortran_env, only: int8, int64
+    use iso_fortran_env, only: int8
     use fortzip
     implicit none
     integer :: failures, checked
