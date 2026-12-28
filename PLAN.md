@@ -21,3 +21,10 @@ that entry and the directory records.
 
 Open: the writer emits no ZIP64 records yet, so archives it writes stay below
 65535 entries and 4 GiB. Code page 437 names are read as bytes, not converted.
+
+## Role in the stack
+
+By the [architecture](https://github.com/lazy-fortran/.github/blob/main/ARCHITECTURE.md) fortzip supplies compression for the store of [dat](https://github.com/lazy-fortran/dat).
+
+- [ ] A fast method for data in use, chosen by measured speed and size on real builds and simulation results, beside DEFLATE. Candidates are LZ4 and Zstandard, both from their published formats.
+- [ ] Incompressible data are recognised after a small sample and stay as they are.
