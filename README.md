@@ -26,7 +26,8 @@ call zstd_decompress(packed, back, status)
 ```
 
 `zstd_compress_into` and `zstd_decompress_into` work in the [memory of the caller](#memory-of-the-caller).
-Frames that need a dictionary are refused.
+Frames that need a dictionary are refused. `zstd_decompress_into` with `least=n` ends soon behind `n` bytes, without
+the checksum of the frame.
 
 ZIP archives, as docx, xlsx and pptx files use them:
 
