@@ -27,6 +27,6 @@ Open: the writer emits no ZIP64 records yet, so archives it writes stay below
 By the [architecture](https://github.com/lazy-fortran/.github/blob/main/ARCHITECTURE.md) fortzip supplies compression for [fortstor](https://github.com/lazy-fortran/fortstor).
 
 - [x] Zstandard beside DEFLATE, written from its published format, [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878). The tests compare both directions with the zstd library.
-- [ ] Zstandard within a factor of 1.5 of the zstd library. Today reading takes twice as long, and so does writing at levels 7 and 9.
+- [ ] Zstandard within a factor of 1.5 of the zstd library. Reading is, writing at levels 7 and 9 is not yet.
 - [ ] Shared dictionaries for many small texts, if they measurably beat compressing neighbours together.
 - [ ] Incompressible data are recognised after a small sample and stay as they are.

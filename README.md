@@ -83,15 +83,16 @@ with their bytes in netCDF's shuffled order, the second are Fortran sources.
 | text, 4 | 167 (165) | 1298 (1375) | 21.4 (21.2) |
 | text, 6 | 114 (106) | 1309 (1426) | 20.7 (20.4) |
 
-Zstandard against version 1.6 of the zstd library, on 8 MB of documentation and Fortran sources, whole and in parts of 8 KB:
+Zstandard against version 1.6 of the zstd library, on 6 MB of documentation, whole and in parts of 8 KB:
 
 | Data, level | Compression, MB/s (zstd) | Decompression, MB/s (zstd) | Size, % (zstd) |
 |---|---|---|---|
-| whole, 1 | 430 (750) | 1143 (2254) | 12.9 (13.7) |
-| whole, 3 | 391 (559) | 1131 (2288) | 12.2 (12.1) |
-| whole, 5 | 146 (162) | 1130 (2166) | 11.2 (11.1) |
-| whole, 7 | 52 (117) | 1134 (2421) | 10.4 (10.3) |
-| 8 KB, 3 | 217 (285) | 537 (1022) | 26.2 (26.0) |
+| whole, 1 | 221 (454) | 1099 (1458) | 31.6 (34.1) |
+| whole, 3 | 176 (244) | 1074 (1427) | 29.9 (29.9) |
+| whole, 5 | 68 (136) | 995 (1176) | 28.1 (28.7) |
+| whole, 7 | 20 (80) | 1084 (1510) | 26.9 (27.4) |
+| whole, 9 | 4 (61) | 1122 (1527) | 26.4 (26.8) |
+| 8 KB, 3 | 162 (220) | 639 (875) | 39.3 (39.2) |
 
 `benchmark/run FILE` measures it. CRC-32
 reaches about a fifth of zlib-ng's speed, which uses a special instruction of the processor.
