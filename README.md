@@ -1,7 +1,7 @@
 # fortzip
 
-DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) compression and
-decompression with CRC-32 and Adler-32, in Fortran only. It builds with
+DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952) and Zstandard (RFC 8878) compression and
+decompression with their checksums, in Fortran only. It builds with
 gfortran and LFortran, so the same code runs natively and in WebAssembly.
 
 ```fortran
@@ -15,6 +15,16 @@ call zlib_decompress(packed, back, status)   ! status == ZIP_OK, or the defect f
 `gzip_compress`/`gzip_decompress` (all members, CRC-32 and length checked),
 `deflate_raw`/`inflate_raw` and `crc32`/`adler32` (with an optional running
 value) complete the interface.
+
+Zstandard, levels 1 to 9:
+
+```fortran
+call zstd_compress(data, packed, level=3)
+call zstd_decompress(packed, back, status)
+```
+
+`zstd_compress_into` and `zstd_decompress_into` work in the [memory of the caller](#memory-of-the-caller).
+Frames that need a dictionary are refused.
 
 ZIP archives, as docx, xlsx and pptx files use them:
 
@@ -71,6 +81,16 @@ with their bytes in netCDF's shuffled order, the second are Fortran sources.
 | text, 4 | 167 (165) | 1298 (1375) | 21.4 (21.2) |
 | text, 6 | 114 (106) | 1309 (1426) | 20.7 (20.4) |
 
+Zstandard against version 1.6 of the zstd library, on 8 MB of documentation and Fortran sources, whole and in parts of 8 KB:
+
+| Data, level | Compression, MB/s (zstd) | Decompression, MB/s (zstd) | Size, % (zstd) |
+|---|---|---|---|
+| whole, 1 | 430 (750) | 1143 (2254) | 12.9 (13.7) |
+| whole, 3 | 391 (559) | 1131 (2288) | 12.2 (12.1) |
+| whole, 5 | 146 (162) | 1130 (2166) | 11.2 (11.1) |
+| whole, 7 | 52 (117) | 1134 (2421) | 10.4 (10.3) |
+| 8 KB, 3 | 217 (285) | 537 (1022) | 26.2 (26.0) |
+
 `benchmark/run FILE` measures it. CRC-32
 reaches about a fifth of zlib-ng's speed, which uses a special instruction of the processor.
 
@@ -83,4 +103,5 @@ fo test        # or: fpm test
 The tests generate their inputs and use the system zlib (`libz.so.1`, opened
 at run time) as the reference: zlib's streams of every level decode, zlib
 decodes ours, every input round-trips at every level and as gzip, and altered
-streams are accepted or refused as by zlib. The library itself needs no C library.
+streams are accepted or refused as by zlib. Zstandard is compared in the same way with `libzstd.so.1`.
+`test_zstd N` changes each frame N times instead of 150, for a longer run. The library itself needs no C library.

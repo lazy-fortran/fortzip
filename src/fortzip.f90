@@ -3,15 +3,19 @@ module fortzip
     !! checksums, in Fortran only. Data are byte arrays (integer(int8)).
     use iso_fortran_env, only: int8, int32, int64
     use iso_c_binding, only: c_ptr
-    use fortzip_checksum, only: crc32, adler32
+    use fortzip_checksum, only: crc32, adler32, xxh64
     use fortzip_inflate, only: inflate_raw, inflate_into, inflate_progress, ZIP_OK, ZIP_ERR_DATA, &
         ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER, ZIP_ERR_SPACE
     use fortzip_deflate, only: deflate_raw, deflate_into, deflate_bound, deflate_work_t
     use fortzip_archive, only: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, &
         zip_add, zip_copy, zip_finish, ZIP_ERR_UNSUPPORTED, ZIP_ERR_NOT_FOUND
+    use fortzip_unzstd, only: zstd_decompress, zstd_decompress_into, zstd_content_size, zstd_read_work_t
+    use fortzip_zstd, only: zstd_compress, zstd_compress_into, zstd_bound, zstd_write_work_t
     implicit none
     private
-    public :: crc32, adler32, inflate_raw, inflate_progress, deflate_raw
+    public :: zstd_compress, zstd_compress_into, zstd_bound, zstd_write_work_t
+    public :: zstd_decompress, zstd_decompress_into, zstd_content_size, zstd_read_work_t
+    public :: crc32, adler32, xxh64, inflate_raw, inflate_progress, deflate_raw
     public :: inflate_into, deflate_into, deflate_bound, deflate_work_t
     public :: zlib_compress_into, zlib_decompress_into, zlib_bound
     public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress

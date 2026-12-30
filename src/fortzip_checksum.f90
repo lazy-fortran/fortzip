@@ -1,9 +1,9 @@
 module fortzip_checksum
-    !! CRC-32 (ISO 3309, as in gzip and PNG) and Adler-32 (RFC 1950).
+    !! CRC-32 (ISO 3309, as in gzip and PNG), Adler-32 (RFC 1950) and XXH64.
     use iso_fortran_env, only: int8, int16, int32, int64
     implicit none
     private
-    public :: crc32, adler32
+    public :: crc32, adler32, xxh64
 
     integer :: i_, k_
     logical, parameter :: LITTLE_ENDIAN = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1_int32
@@ -135,6 +135,67 @@ contains
         b = modulo(b, BASE)
         adler = ior(shiftl(int(b - 65536 * shiftr(b, 15), int32), 16), int(a, int32))
     end function adler_of
+
+    pure integer(int64) function xxh64(data, seed) result(h)
+        !! XXH64 of data, the checksum of Zstandard. The products are meant
+        !! modulo 2**64, which is what the processor computes.
+        integer(int8), intent(in), contiguous :: data(:)
+        integer(int64), intent(in), optional :: seed
+        integer(int64) :: start
+        start = 0
+        if (present(seed)) start = seed
+        h = xxh64_of(data, size(data, kind=int64), start)
+    end function xxh64
+
+    pure integer(int64) function xxh64_of(data, n, seed) result(h)
+        integer(int64), intent(in) :: n, seed
+        integer(int8), intent(in) :: data(0:n - 1)
+        integer(int64), parameter :: P1 = -7046029288634856825_int64, P2 = -4417276706812531889_int64, &
+            P3 = 1609587929392839161_int64, P4 = -8796714831421723037_int64, P5 = 2870177450012600261_int64
+        integer(int64) :: a, b, c, d, k, word
+        integer :: j
+        k = 0
+        if (n >= 32) then
+            a = seed + P1 + P2
+            b = seed + P2
+            c = seed
+            d = seed - P1
+            do k = 0, n - 32, 32
+                a = P1 * ishftc(a + P2 * load64(data, k), 31)
+                b = P1 * ishftc(b + P2 * load64(data, k + 8), 31)
+                c = P1 * ishftc(c + P2 * load64(data, k + 16), 31)
+                d = P1 * ishftc(d + P2 * load64(data, k + 24), 31)
+            end do
+            h = ishftc(a, 1) + ishftc(b, 7) + ishftc(c, 12) + ishftc(d, 18)
+            h = joined(joined(joined(joined(h, a), b), c), d)
+        else
+            h = seed + P5
+        end if
+        h = h + n
+        do while (k + 8 <= n)
+            h = ishftc(ieor(h, P1 * ishftc(P2 * load64(data, k), 31)), 27) * P1 + P4
+            k = k + 8
+        end do
+        if (k + 4 <= n) then
+            word = 0
+            do j = 3, 0, -1
+                word = ior(shiftl(word, 8), iand(int(data(k + j), int64), 255_int64))
+            end do
+            h = ishftc(ieor(h, P1 * word), 23) * P2 + P3
+            k = k + 4
+        end if
+        do k = k, n - 1
+            h = ishftc(ieor(h, P5 * iand(int(data(k), int64), 255_int64)), 11) * P1
+        end do
+        h = P2 * ieor(h, shiftr(h, 33))
+        h = P3 * ieor(h, shiftr(h, 29))
+        h = ieor(h, shiftr(h, 32))
+    contains
+        pure integer(int64) function joined(h, lane)
+            integer(int64), intent(in) :: h, lane
+            joined = P1 * ieor(h, P1 * ishftc(P2 * lane, 31)) + P4
+        end function joined
+    end function xxh64_of
 
     include "fortzip_memory.inc"
 
