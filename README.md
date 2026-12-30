@@ -13,6 +13,8 @@ call zlib_decompress(packed, back, status)   ! status == ZIP_OK, or the defect f
 ```
 
 `gzip_compress`/`gzip_decompress` (all members, CRC-32 and length checked),
+`gzip_decompress_into` (the same into an array of the caller, which bounds the
+size of foreign input),
 `deflate_raw`/`inflate_raw` and `crc32`/`adler32` (with an optional running
 value) complete the interface.
 
