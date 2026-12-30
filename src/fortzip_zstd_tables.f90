@@ -21,6 +21,14 @@ module fortzip_zstd_tables
     integer(int32), parameter :: ML_MORE(0:ML_LAST) = [(0, i_ = 0, 31), 1, 1, 1, 1, 2, 2, 3, 3, &
         4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 
+    ! Smallest value and number of bits after it of each symbol, packed for reading: bits 8-15 the number, 32-63 the value
+    integer(int64), parameter :: LL_VALUE(0:LL_LAST) = [(ior(shiftl(int(LL_FIRST(i_), int64), 32), &
+        shiftl(int(LL_MORE(i_), int64), 8)), i_ = 0, LL_LAST)]
+    integer(int64), parameter :: ML_VALUE(0:ML_LAST) = [(ior(shiftl(int(ML_FIRST(i_), int64), 32), &
+        shiftl(int(ML_MORE(i_), int64), 8)), i_ = 0, ML_LAST)]
+    integer(int64), parameter :: OF_VALUE(0:OF_LAST) = [(ior(shiftl(1_int64, 32 + i_), &
+        shiftl(int(i_, int64), 8)), i_ = 0, OF_LAST)]
+
     ! Frequencies that need no table in the file, -1 for less than one.
     integer, parameter :: LL_COMMON_LOG = 6, ML_COMMON_LOG = 6, OF_COMMON_LOG = 5
     integer, parameter :: LL_LOG_MAX = 9, ML_LOG_MAX = 9, OF_LOG_MAX = 8

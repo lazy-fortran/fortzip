@@ -2,7 +2,7 @@ module fortzip_unzstd
     !! Reading of Zstandard (RFC 8878). Bit streams are read from their end. The
     !! place in one is the number of bits before it in the whole input, so that
     !! a damaged stream is noticed by a place in front of its start.
-    use iso_fortran_env, only: int8, int32, int64
+    use iso_fortran_env, only: int8, int16, int32, int64
     use fortzip_checksum, only: xxh64
     use fortzip_inflate, only: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, &
         ZIP_ERR_HEADER, ZIP_ERR_SPACE
@@ -14,6 +14,8 @@ module fortzip_unzstd
     logical, parameter :: LITTLE_ENDIAN = transfer([1_int8, 0_int8, 0_int8, 0_int8], 0_int32) == 1_int32
     integer, parameter :: HUFFMAN_LOG_MAX = 11, WEIGHT_LOG_MAX = 6
     integer(int64), parameter :: MARGIN = 32     ! that copies may write behind their end
+    ! Of the 57 bits that are read at once, the next three states need this many at most
+    integer, parameter :: ENOUGH = 57 - LL_LOG_MAX - ML_LOG_MAX - OF_LOG_MAX
 
     type :: codes_t
         !! For each state: bits 0-7 the bits that lead to the next one, 8-15 the
@@ -26,8 +28,8 @@ module fortzip_unzstd
         !! Memory that one call after another may use, each thread its own.
         private
         integer(int8) :: literals(0:ZSTD_BLOCK_MAX + MARGIN - 1) = 0_int8
-        integer(int32) :: huffman(0:2**HUFFMAN_LOG_MAX - 1) = 0     ! bits 0-7 length of the code, then the byte
-        integer :: huffman_log = 0       ! 0: there is no table yet
+        integer(int16) :: huffman(0:2**HUFFMAN_LOG_MAX - 1) = 0_int16     ! bits 0-7 length of the code, then the byte
+        logical :: has_huffman = .false.
         type(codes_t) :: ll, ml, of
     end type zstd_read_work_t
 
@@ -159,7 +161,7 @@ contains
         if (status /= ZIP_OK) return
         start = n
         repeated = [1, 4, 8]
-        work%huffman_log = 0
+        work%has_huffman = .false.
         work%ll%log = -1
         work%ml%log = -1
         work%of%log = -1
@@ -253,13 +255,13 @@ contains
         pos = pos + 1
         if (iand(modes, 3) /= 0) return
         call read_codes(src, pos, end, ibits(modes, 6, 2), LL_COMMON, LL_COMMON_LOG, LL_LOG_MAX, LL_LAST, &
-            LL_FIRST, LL_MORE, work%ll, is_right)
+            LL_VALUE, work%ll, is_right)
         if (.not. is_right) return
         call read_codes(src, pos, end, ibits(modes, 4, 2), OF_COMMON, OF_COMMON_LOG, OF_LOG_MAX, OF_LAST, &
-            [0], [0], work%of, is_right)
+            OF_VALUE, work%of, is_right)
         if (.not. is_right) return
         call read_codes(src, pos, end, ibits(modes, 2, 2), ML_COMMON, ML_COMMON_LOG, ML_LOG_MAX, ML_LAST, &
-            ML_FIRST, ML_MORE, work%ml, is_right)
+            ML_VALUE, work%ml, is_right)
         if (.not. is_right) return
         call run_sequences(src, pos, end, sequences, work%ll, work%ml, work%of, work%literals, literals, &
             dst, room, start, n, repeated, status)
@@ -322,13 +324,13 @@ contains
         if (n > ZSTD_BLOCK_MAX .or. pos + packed > end) return
         last = pos + packed
         if (kind == 2) then
-            call read_huffman(src, pos, last, work%huffman, work%huffman_log)
+            call read_huffman(src, pos, last, work%huffman, work%has_huffman)
         end if
-        if (work%huffman_log == 0) return
+        if (.not. work%has_huffman) return
         if (form == 0) then
             ends(1) = stream_end(src, pos, last)
             if (ends(1) < 0) return
-            call one_stream(src, work%huffman, work%huffman_log, ends(1), work%literals, 0_int64, n)
+            call one_stream(src, work%huffman, ends(1), work%literals, 0_int64, n)
             is_right = ends(1) == 8 * pos
         else
             if (pos + 6 > last .or. n < 6) return
@@ -343,87 +345,108 @@ contains
             ends(4) = stream_end(src, starts(4), last)
             part = (n + 3) / 4
             if (any(ends < 0) .or. 3 * part > n) return
-            call four_streams(src, work%huffman, work%huffman_log, ends, work%literals, part, n)
+            call four_streams(src, work%huffman, ends, work%literals, part, n)
             is_right = all(ends == 8 * starts)
         end if
         pos = last
     end subroutine read_literals
 
-    subroutine four_streams(src, table, log, place, out, part, n)
+    subroutine four_streams(src, table, place, out, part, n)
         !! Four streams at once, since the processor works on them side by side.
         integer(int8), intent(in) :: src(0:*)
-        integer(int32), intent(in) :: table(0:)
-        integer, intent(in) :: log
+        integer(int16), intent(in) :: table(0:*)
         integer(int64), intent(inout) :: place(4)
-        integer(int8), intent(inout) :: out(0:)
+        integer(int8), intent(inout) :: out(0:*)
         integer(int64), intent(in) :: part, n
-        integer(int64) :: p1, p2, p3, p4, w1, w2, w3, w4, k, rounds
-        integer :: j, drop
+        integer(int64) :: p1, p2, p3, p4, w1, w2, w3, w4, k, i, rounds
+        integer(int32) :: e1, e2, e3, e4, s1, s2, s3, s4
+        integer :: j
         p1 = place(1)
         p2 = place(2)
         p3 = place(3)
         p4 = place(4)
-        drop = 64 - log
-        rounds = (n - 3 * part) / 5
-        do k = 0, 5 * (rounds - 1), 5
-            w1 = bits_before(src, p1)
-            w2 = bits_before(src, p2)
-            w3 = bits_before(src, p3)
-            w4 = bits_before(src, p4)
-            do j = 0, 4
-                call symbol(w1, p1, k + j)
-                call symbol(w2, p2, k + j + part)
-                call symbol(w3, p3, k + j + 2 * part)
-                call symbol(w4, p4, k + j + 3 * part)
+        k = 0
+        do
+            ! As many rounds as surely stay behind the start of the input.
+            rounds = min((n - 3 * part - k) / 5, (min(p1, p2, p3, p4) - 64) / (5 * HUFFMAN_LOG_MAX))
+            if (rounds < 1) exit
+            do i = 1, rounds
+                w1 = bits_inside(src, p1)
+                w2 = bits_inside(src, p2)
+                w3 = bits_inside(src, p3)
+                w4 = bits_inside(src, p4)
+                s1 = 0
+                s2 = 0
+                s3 = 0
+                s4 = 0
+                !GCC$ unroll 5
+                do j = 0, 4
+                    e1 = table(shiftr(w1, 64 - HUFFMAN_LOG_MAX))
+                    e2 = table(shiftr(w2, 64 - HUFFMAN_LOG_MAX))
+                    e3 = table(shiftr(w3, 64 - HUFFMAN_LOG_MAX))
+                    e4 = table(shiftr(w4, 64 - HUFFMAN_LOG_MAX))
+                    w1 = shiftl(w1, iand(e1, 63))
+                    w2 = shiftl(w2, iand(e2, 63))
+                    w3 = shiftl(w3, iand(e3, 63))
+                    w4 = shiftl(w4, iand(e4, 63))
+                    out(k + j) = int(shifta(e1, 8), int8)
+                    out(k + j + part) = int(shifta(e2, 8), int8)
+                    out(k + j + 2 * part) = int(shifta(e3, 8), int8)
+                    out(k + j + 3 * part) = int(shifta(e4, 8), int8)
+                    s1 = s1 + e1
+                    s2 = s2 + e2
+                    s3 = s3 + e3
+                    s4 = s4 + e4
+                end do
+                p1 = p1 - iand(s1, 255)  ! the five lengths together stay below 256
+                p2 = p2 - iand(s2, 255)
+                p3 = p3 - iand(s3, 255)
+                p4 = p4 - iand(s4, 255)
+                k = k + 5
             end do
         end do
         place = [p1, p2, p3, p4]
-        k = 5 * max(0_int64, rounds)
-        call one_stream(src, table, log, place(1), out, k, part)
-        call one_stream(src, table, log, place(2), out, part + k, 2 * part)
-        call one_stream(src, table, log, place(3), out, 2 * part + k, 3 * part)
-        call one_stream(src, table, log, place(4), out, 3 * part + k, n)
-    contains
-        subroutine symbol(w, p, to)
-            integer(int64), intent(inout) :: w, p
-            integer(int64), intent(in) :: to
-            integer(int32) :: entry
-            entry = table(shiftr(w, drop))
-            out(to) = int(shifta(entry, 8), int8)
-            w = shiftl(w, iand(entry, 255))
-            p = p - iand(entry, 255)
-        end subroutine symbol
+        call one_stream(src, table, place(1), out, k, part)
+        call one_stream(src, table, place(2), out, part + k, 2 * part)
+        call one_stream(src, table, place(3), out, 2 * part + k, 3 * part)
+        call one_stream(src, table, place(4), out, 3 * part + k, n)
     end subroutine four_streams
 
-    pure subroutine one_stream(src, table, log, place, out, from, to)
+    pure subroutine one_stream(src, table, place, out, from, to)
         integer(int8), intent(in) :: src(0:*)
-        integer(int32), intent(in) :: table(0:)
-        integer, intent(in) :: log
+        integer(int16), intent(in) :: table(0:*)
         integer(int64), intent(inout) :: place
-        integer(int8), intent(inout) :: out(0:)
+        integer(int8), intent(inout) :: out(0:*)
         integer(int64), intent(in) :: from, to
         integer(int64) :: k, w
         integer(int32) :: entry
-        w = 0
+        integer :: left
+        left = 0
         do k = from, to - 1
-            if (modulo(k - from, 5_int64) == 0) w = bits_before(src, place)
-            entry = table(shiftr(w, 64 - log))
+            if (left == 0) then
+                w = bits_before(src, place)
+                left = 5
+            end if
+            left = left - 1
+            entry = table(shiftr(w, 64 - HUFFMAN_LOG_MAX))
             out(k) = int(shifta(entry, 8), int8)
-            w = shiftl(w, iand(entry, 255))
-            place = place - iand(entry, 255)
+            w = shiftl(w, iand(entry, 63))
+            place = place - iand(entry, 63)
         end do
     end subroutine one_stream
 
-    pure subroutine read_huffman(src, pos, end, table, log)
-        !! log is 0 if the description is wrong.
+    pure subroutine read_huffman(src, pos, end, table, is_right)
+        !! The table always has 2**HUFFMAN_LOG_MAX entries, so that its index
+        !! is a shift by a constant.
         integer(int8), intent(in) :: src(0:*)
         integer(int64), intent(inout) :: pos
         integer(int64), intent(in) :: end
-        integer(int32), intent(inout) :: table(0:)
-        integer, intent(out) :: log
-        integer(int32) :: weight(0:255), next(HUFFMAN_LOG_MAX + 2), entry
-        integer :: head, n, k, sum, rest, width
-        log = 0
+        integer(int16), intent(inout) :: table(0:2**HUFFMAN_LOG_MAX - 1)
+        logical, intent(out) :: is_right
+        integer(int32) :: weight(0:255), next(HUFFMAN_LOG_MAX + 2)
+        integer(int16) :: entry
+        integer :: head, n, k, sum, rest, width, to
+        is_right = .false.
         if (pos >= end) return
         head = int(little(src, pos, 1))
         pos = pos + 1
@@ -463,12 +486,20 @@ contains
         end do
         do head = 0, n
             if (weight(head) == 0) cycle
-            width = 2**(weight(head) - 1)
-            entry = 256 * (head - 2 * iand(head, 128)) + k + 1 - weight(head)
-            table(next(weight(head)):next(weight(head)) + width - 1) = entry
-            next(weight(head)) = next(weight(head)) + width
+            width = shiftl(1, weight(head) - 1 + HUFFMAN_LOG_MAX - k)
+            entry = int(256 * (head - 2 * iand(head, 128)) + k + 1 - weight(head), int16)
+            to = shiftl(next(weight(head)), HUFFMAN_LOG_MAX - k)
+            next(weight(head)) = next(weight(head)) + shiftl(1, weight(head) - 1)
+            if (width >= 4) then
+                do to = to, to + width - 1, 4
+                    table(to:to + 3) = entry
+                end do
+            else
+                table(to) = entry
+                table(to + width - 1) = entry
+            end if
         end do
-        log = k
+        is_right = .true.
     end subroutine read_huffman
 
     pure subroutine read_weights(src, first, end, weight, n)
@@ -519,12 +550,13 @@ contains
 
     ! --- tables of the sequences --------------------------------------------
 
-    pure subroutine read_codes(src, pos, end, mode, common, common_log, log_max, last_max, first, more, codes, is_right)
+    pure subroutine read_codes(src, pos, end, mode, common, common_log, log_max, last_max, value, codes, is_right)
         integer(int8), intent(in) :: src(0:*)
         integer(int64), intent(inout) :: pos
         integer(int64), intent(in) :: end
         integer, intent(in) :: mode, common_log, log_max, last_max
-        integer(int32), intent(in) :: common(0:), first(0:), more(0:)
+        integer(int32), intent(in) :: common(0:)
+        integer(int64), intent(in) :: value(0:*)
         type(codes_t), intent(inout) :: codes
         logical, intent(out) :: is_right
         integer(int32) :: frequency(0:ML_LAST), next(0:ML_LAST), symbol(0:511)
@@ -541,7 +573,7 @@ contains
             pos = pos + 1
             if (s > last_max) return
             codes%log = 0
-            codes%state(0) = value_of(s)
+            codes%state(0) = value(s)
             is_right = .true.
             return
         case (2)
@@ -556,20 +588,11 @@ contains
         do k = 0, 2**log - 1
             s = symbol(k)
             bits = log - (31 - leadz(next(s)))
-            codes%state(k) = value_of(s) + bits + shiftl(int(shiftl(next(s), bits) - 2**log, int64), 16)
+            codes%state(k) = value(s) + bits + shiftl(int(shiftl(next(s), bits) - 2**log, int64), 16)
             next(s) = next(s) + 1
         end do
         codes%log = log
         is_right = .true.
-    contains
-        pure integer(int64) function value_of(s)
-            integer, intent(in) :: s
-            if (last_max == OF_LAST) then
-                value_of = ior(shiftl(shiftl(1_int64, s), 32), shiftl(int(s, int64), 8))
-            else
-                value_of = ior(shiftl(int(first(s), int64), 32), shiftl(int(more(s), int64), 8))
-            end if
-        end function value_of
     end subroutine read_codes
 
     pure subroutine read_frequencies(src, pos, end, last_max, log_max, frequency, last, log)
@@ -640,8 +663,10 @@ contains
         integer(int64), intent(inout) :: n, repeated(3)
         integer, intent(out) :: status
         integer(int64) :: place, w, i, ll_state, ml_state, of_state, a, b, c
-        integer(int64) :: run, length, offset, from, r1, r2, r3, block_end, k
-        integer :: bits
+        integer(int64) :: run, length, offset, from, r1, r2, r3, block_end, k, x, y
+        integer(int64) :: next, easy_end, first_bit
+        integer :: bits, more
+        logical :: is_easy
         status = ZIP_ERR_DATA
         place = stream_end(src, first, end)
         if (place < 0) return
@@ -657,33 +682,35 @@ contains
         r3 = repeated(3)
         from = 0
         block_end = n + ZSTD_BLOCK_MAX
+        easy_end = min(block_end, room - MARGIN)
+        first_bit = 8 * first
         do i = 1, count
             a = ll%state(ll_state)
             b = ml%state(ml_state)
             c = of%state(of_state)
-            w = bits_before(src, place)
+            w = bits_inside(src, place)
+            more = int(ibits(a, 8, 8) + ibits(b, 8, 8) + ibits(c, 8, 8))
             bits = int(ibits(c, 8, 8))
             offset = shiftr(c, 32) + taken(w, bits)
-            w = shiftl(w, bits)
-            place = place - bits
+            w = shiftl(w, iand(bits, 63))
             bits = int(ibits(b, 8, 8))
             length = shiftr(b, 32) + taken(w, bits)
-            place = place - bits
-            w = bits_before(src, place)
+            w = shiftl(w, iand(bits, 63))
             bits = int(ibits(a, 8, 8))
+            place = place - more
+            if (more > ENOUGH) w = bits_before(src, place + bits)
             run = shiftr(a, 32) + taken(w, bits)
-            w = shiftl(w, bits)
-            place = place - bits
+            w = shiftl(w, iand(bits, 63))
             if (i < count) then
-                bits = int(iand(a, 255_int64))
+                bits = int(iand(a, 63_int64))
                 ll_state = ibits(a, 16, 16) + taken(w, bits)
                 w = shiftl(w, bits)
                 place = place - bits
-                bits = int(iand(b, 255_int64))
+                bits = int(iand(b, 63_int64))
                 ml_state = ibits(b, 16, 16) + taken(w, bits)
                 w = shiftl(w, bits)
                 place = place - bits
-                bits = int(iand(c, 255_int64))
+                bits = int(iand(c, 63_int64))
                 of_state = ibits(c, 16, 16) + taken(w, bits)
                 place = place - bits
             end if
@@ -711,20 +738,40 @@ contains
             end if
             r1 = offset
 
-            if (place < 8 * first .or. from + run > literals_end .or. offset < 1 .or. &
-                offset > n + run - start .or. n + run + length > block_end) return
-            if (n + run + length > room) then
-                status = ZIP_ERR_SPACE
-                return
-            end if
-            if (n + run + length + MARGIN <= room) then
-                do k = 0, run - 1, 16
-                    call store64(dst, n + k, load64(literals, from + k))
-                    call store64(dst, n + k + 8, load64(literals, from + k + 8))
+            next = n + run + length
+            is_easy = next <= easy_end .and. from + run <= literals_end .and. place >= first_bit .and. &
+                offset <= n + run - start .and. offset > 0
+            if (is_easy) then
+                k = 0                    ! most are short, so the first 16 bytes come without a question
+                do
+                    x = load64(literals, from + k)
+                    y = load64(literals, from + k + 8)
+                    call store64(dst, n + k, x)
+                    call store64(dst, n + k + 8, y)
+                    k = k + 16
+                    if (k >= run) exit
                 end do
                 n = n + run
-                call copy_match(dst, n, offset, length)
+                if (offset >= 16) then
+                    k = n
+                    do
+                        x = load64(dst, k - offset)
+                        y = load64(dst, k - offset + 8)
+                        call store64(dst, k, x)
+                        call store64(dst, k + 8, y)
+                        k = k + 16
+                        if (k >= n + length) exit
+                    end do
+                else
+                    call copy_near(dst, n, offset, length)
+                end if
             else
+                if (place < first_bit .or. from + run > literals_end .or. offset < 1 .or. &
+                    offset > n + run - start .or. next > block_end) return
+                if (next > room) then
+                    status = ZIP_ERR_SPACE
+                    return
+                end if
                 do k = 0, run - 1
                     dst(n + k) = literals(from + k)
                 end do
@@ -733,7 +780,7 @@ contains
                     dst(k) = dst(k - offset)
                 end do
             end if
-            n = n + length
+            n = next
             from = from + run
         end do
         if (place /= 8 * first) return
@@ -749,19 +796,12 @@ contains
         status = ZIP_OK
     end subroutine run_sequences
 
-    pure subroutine copy_match(a, to, offset, length)
-        !! May write up to MARGIN - 1 bytes behind the end.
+    pure subroutine copy_near(a, to, offset, length)
+        !! From less than 16 bytes before. May write up to MARGIN - 1 bytes behind the end.
         integer(int8), intent(inout) :: a(0:*)
         integer(int64), intent(in) :: to, offset, length
-        integer(int64) :: k, distance, x, y
-        if (offset >= 16) then
-            do k = to, to + length - 1, 16
-                x = load64(a, k - offset)
-                y = load64(a, k - offset + 8)
-                call store64(a, k, x)
-                call store64(a, k + 8, y)
-            end do
-        else if (offset >= 8) then
+        integer(int64) :: k, distance
+        if (offset >= 8) then
             do k = to, to + length - 1, 8
                 call store64(a, k, load64(a, k - offset))
             end do
@@ -776,7 +816,7 @@ contains
                 call store64(a, k, load64(a, k - distance))
             end do
         end if
-    end subroutine copy_match
+    end subroutine copy_near
 
     ! --- bits ---------------------------------------------------------------
 
@@ -797,14 +837,22 @@ contains
                 if (from + k >= 0) w = ior(w, iand(int(src(from + k), int64), 255_int64))
             end do
         end if
-        w = shiftl(w, int(8 * (from + 8) - place))
+        w = shiftl(w, int(iand(-place, 7_int64)))
     end function bits_before
 
+    pure integer(int64) function bits_inside(src, place) result(w)
+        !! The same for a place that has at least 57 bits before it.
+        integer(int8), intent(in) :: src(0:*)
+        integer(int64), intent(in) :: place
+        w = shiftl(load64(src, shiftr(place + 7, 3) - 8), int(iand(-place, 7_int64)))
+    end function bits_inside
+
     pure integer(int64) function taken(w, n)
-        !! The highest n bits of w. Two shifts, since n may be 0.
+        !! The highest n bits of w, n < 64. Two shifts, since n may be 0. With
+        !! the mask, which changes nothing, no code looks for shifts by 64.
         integer(int64), intent(in) :: w
         integer, intent(in) :: n
-        taken = shiftr(shiftr(w, 1), 63 - n)
+        taken = shiftr(shiftr(w, 1), iand(not(n), 63))
     end function taken
 
     pure integer(int64) function stream_end(src, first, end) result(place)
