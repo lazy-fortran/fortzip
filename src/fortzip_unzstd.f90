@@ -47,26 +47,32 @@ contains
         if (status /= ZIP_OK) n = -1
     end function zstd_content_size
 
-    subroutine zstd_decompress(src, out, status)
-        !! The content of all frames of src.
+    subroutine zstd_decompress(src, out, status, work)
+        !! The content of all frames of src. Many small calls are faster with `work`.
         integer(int8), intent(in), contiguous :: src(:)
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
-        type(zstd_read_work_t), allocatable :: work
+        type(zstd_read_work_t), intent(inout), optional, target :: work
+        type(zstd_read_work_t), pointer :: memory
         integer(int8), allocatable :: buffer(:)
         integer(int64) :: n, room
-        allocate (work)
+        if (present(work)) then
+            memory => work
+        else
+            allocate (memory)
+        end if
         ! A stated size may be a lie. No block of 4 bytes gives more than ZSTD_BLOCK_MAX.
         room = zstd_content_size(src)
         if (room < 0) room = max(4096_int64, 4 * size(src, kind=int64))
         room = min(room, (size(src, kind=int64) / 4 + 1) * ZSTD_BLOCK_MAX)
         do
             allocate (buffer(room))
-            call zstd_decompress_into(src, buffer, n, status, work)
+            call zstd_decompress_into(src, buffer, n, status, memory)
             if (status /= ZIP_ERR_SPACE) exit
             deallocate (buffer)
             room = 2 * room + 4096
         end do
+        if (.not. present(work)) deallocate (memory)
         if (status /= ZIP_OK) n = 0
         if (n == room) then
             call move_alloc(buffer, out)
@@ -76,16 +82,23 @@ contains
         end if
     end subroutine zstd_decompress
 
-    subroutine zstd_decompress_into(src, dst, n, status, work)
+    subroutine zstd_decompress_into(src, dst, n, status, work, least)
         !! The content of all frames of src in the first `n` bytes of the
         !! caller's dst. ZIP_ERR_SPACE if it does not fit. Bytes of dst behind it
         !! may change. Frames that need a dictionary are refused.
+        !!
+        !! With `least` it may end as soon as there are so many bytes, of which
+        !! no checksum has been compared then. The caller has to know in another
+        !! way that they are right.
         integer(int8), intent(in), contiguous :: src(:)
         integer(int8), intent(inout), contiguous :: dst(:)
         integer(int64), intent(out) :: n
         integer, intent(out) :: status
         type(zstd_read_work_t), intent(inout) :: work
-        integer(int64) :: pos, total
+        integer(int64), intent(in), optional :: least
+        integer(int64) :: pos, total, wanted
+        wanted = huge(wanted)
+        if (present(least)) wanted = least
         n = 0
         pos = 0
         total = size(src, kind=int64)
@@ -98,8 +111,8 @@ contains
                 if (pos > total) return
                 status = ZIP_OK
             else
-                call frame(src, total, dst, size(dst, kind=int64), pos, n, status, work)
-                if (status /= ZIP_OK) return
+                call frame(src, total, dst, size(dst, kind=int64), wanted, pos, n, status, work)
+                if (status /= ZIP_OK .or. n >= wanted) return
             end if
             if (pos == total) return
             status = ZIP_ERR_TRUNCATED
@@ -148,8 +161,8 @@ contains
         status = ZIP_OK
     end subroutine frame_header
 
-    subroutine frame(src, total, dst, room, pos, n, status, work)
-        integer(int64), intent(in) :: total, room
+    subroutine frame(src, total, dst, room, wanted, pos, n, status, work)
+        integer(int64), intent(in) :: total, room, wanted
         integer(int8), intent(in) :: src(0:total - 1)
         integer(int8), intent(inout) :: dst(0:room - 1)
         integer(int64), intent(inout) :: pos, n
@@ -193,13 +206,15 @@ contains
             case (2)
                 status = ZIP_ERR_TRUNCATED
                 if (pos + length > total) return
-                call block(src, pos, pos + length, dst, room, start, n, repeated, work, status)
-                if (status /= ZIP_OK) return
+                call block(src, pos, pos + length, dst, room, wanted, start, n, repeated, work, status)
+                if (status /= ZIP_OK .or. n >= wanted) return
                 pos = pos + length
             case default
                 return
             end select
             if (btest(header, 0)) exit
+            status = ZIP_OK
+            if (n >= wanted) return
         end do
         status = ZIP_ERR_DATA
         if (content >= 0 .and. content /= n - start) return
@@ -213,10 +228,10 @@ contains
         status = ZIP_OK
     end subroutine frame
 
-    subroutine block(src, first, end, dst, room, start, n, repeated, work, status)
+    subroutine block(src, first, end, dst, room, wanted, start, n, repeated, work, status)
         !! The compressed block src(first:end - 1).
         integer(int8), intent(in) :: src(0:*)
-        integer(int64), intent(in) :: first, end, room, start
+        integer(int64), intent(in) :: first, end, room, wanted, start
         integer(int8), intent(inout) :: dst(0:room - 1)
         integer(int64), intent(inout) :: n, repeated(3)
         type(zstd_read_work_t), intent(inout) :: work
@@ -264,7 +279,7 @@ contains
             ML_VALUE, work%ml, is_right)
         if (.not. is_right) return
         call run_sequences(src, pos, end, sequences, work%ll, work%ml, work%of, work%literals, literals, &
-            dst, room, start, n, repeated, status)
+            dst, room, wanted, start, n, repeated, status)
     end subroutine block
 
     ! --- literals -----------------------------------------------------------
@@ -653,10 +668,10 @@ contains
 
     ! --- sequences ----------------------------------------------------------
 
-    subroutine run_sequences(src, first, end, count, ll, ml, of, literals, literals_end, dst, room, start, n, &
-            repeated, status)
+    subroutine run_sequences(src, first, end, count, ll, ml, of, literals, literals_end, dst, room, wanted, &
+            start, n, repeated, status)
         integer(int8), intent(in) :: src(0:*)
-        integer(int64), intent(in) :: first, end, count, literals_end, room, start
+        integer(int64), intent(in) :: first, end, count, literals_end, room, wanted, start
         type(codes_t), intent(in) :: ll, ml, of
         integer(int8), intent(in) :: literals(0:*)
         integer(int8), intent(inout) :: dst(0:room - 1)
@@ -782,6 +797,10 @@ contains
             end if
             n = next
             from = from + run
+            if (n >= wanted) then
+                status = ZIP_OK
+                return
+            end if
         end do
         if (place /= 8 * first) return
         run = literals_end - from

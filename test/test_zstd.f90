@@ -56,9 +56,34 @@ contains
             call zstd_decompress(packed, back, status)
             call check(status == ZIP_OK, trim(name)//" is read")
             call check(same(back, data), trim(name)//" has the same bytes")
+            call check_least(packed, data, trim(name))
         end do
         call check_writing(data, kind)
     end subroutine check_input
+
+    subroutine check_least(packed, data, name)
+        !! The first bytes are right, and what comes far behind them is not looked at.
+        integer(int8), intent(in) :: packed(:), data(:)
+        character(len=*), intent(in) :: name
+        integer(int8), allocatable :: room(:), broken(:)
+        integer(int64) :: n, least
+        integer :: status, part
+        allocate (room(size(data)))
+        do part = 0, 4
+            least = (size(data, kind=int64) * part) / 4
+            room = 99_int8
+            call zstd_decompress_into(packed, room, n, status, work, least)
+            call check(status == ZIP_OK .and. n >= least .and. n <= size(data), name//" gives the least number of bytes")
+            if (n < least .or. n > size(data)) return
+            call check(same(room(:n), data(:n)), name//" gives the first bytes")
+        end do
+        if (size(data) < 200000) return
+        broken = packed(:size(packed) - 1)
+        call zstd_decompress_into(broken, room, n, status, work, 1000_int64)
+        call check(status == ZIP_OK .and. n < 200000, name//" ends early")
+        call zstd_decompress_into(broken, room, n, status, work)
+        call check(status /= ZIP_OK, name//" misses its end")
+    end subroutine check_least
 
     subroutine check_writing(data, kind)
         !! The same memory for all levels and sizes, as a program would use it.
