@@ -24,7 +24,10 @@ Open: the writer emits no ZIP64 records yet, so archives it writes stay below
 
 ## Role in the stack
 
-By the [architecture](https://github.com/lazy-fortran/.github/blob/main/ARCHITECTURE.md) fortzip supplies compression for the store of [dat](https://github.com/lazy-fortran/dat).
+By the [architecture](https://github.com/lazy-fortran/.github/blob/main/ARCHITECTURE.md) fortzip supplies compression for [fortstor](https://github.com/lazy-fortran/fortstor).
 
-- [ ] A fast method for data in use, chosen by measured speed and size on real builds and simulation results, beside DEFLATE. Candidates are LZ4 and Zstandard, both from their published formats.
+- [ ] Zstandard beside DEFLATE, written from its published format, [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878). Reading first, then writing.
+      Done when it reads what the `zstd` program writes at every level, `zstd` reads what fortzip writes, damaged input ends with an error and never outside the caller's memory,
+      and speed and size stand beside those of `zstd` in the benchmark.
+- [ ] Shared dictionaries for many small texts, if they measurably beat compressing neighbours together.
 - [ ] Incompressible data are recognised after a small sample and stay as they are.
