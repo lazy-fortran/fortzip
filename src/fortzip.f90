@@ -18,7 +18,8 @@ module fortzip
     public :: crc32, adler32, xxh64, inflate_raw, inflate_progress, deflate_raw
     public :: inflate_into, deflate_into, deflate_bound, deflate_work_t
     public :: zlib_compress_into, zlib_decompress_into, zlib_bound
-    public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress
+    public :: zlib_compress, zlib_decompress, gzip_compress, gzip_decompress, &
+        gzip_decompress_into
     public :: ZIP_OK, ZIP_ERR_DATA, ZIP_ERR_TRUNCATED, ZIP_ERR_CHECKSUM, ZIP_ERR_HEADER, &
         ZIP_ERR_SPACE
     public :: zip_archive_t, zip_entry_t, zip_writer_t, zip_open, zip_read, zip_add, zip_copy
@@ -168,75 +169,96 @@ contains
         integer(int8), allocatable, intent(out) :: out(:)
         integer, intent(out) :: status
         integer(int8), allocatable :: member(:), joined(:)
-        integer :: pos, flg, n, used
+        integer(int64) :: pos
+        integer :: n, used
         allocate (out(0))
-        status = ZIP_OK
         pos = 1
         do
-            if (pos + 17 > size(src)) then
-                status = ZIP_ERR_TRUNCATED
-                return
-            end if
-            if (byte(src(pos)) /= 31 .or. byte(src(pos + 1)) /= 139 .or. &
-                byte(src(pos + 2)) /= 8) then
-                status = ZIP_ERR_HEADER
-                return
-            end if
-            flg = byte(src(pos + 3))
-            if (iand(flg, 224) /= 0) then
-                status = ZIP_ERR_HEADER
-                return
-            end if
-            pos = pos + 10
-            if (iand(flg, 4) /= 0) then ! FEXTRA: two-byte length, then the field
-                if (pos + 1 > size(src)) then
-                    status = ZIP_ERR_TRUNCATED
-                    return
-                end if
-                pos = pos + 2 + byte(src(pos)) + 256 * byte(src(pos + 1))
-            end if
-            if (iand(flg, 8) /= 0) call skip_string(pos) ! FNAME
-            if (iand(flg, 16) /= 0) call skip_string(pos) ! FCOMMENT
-            if (iand(flg, 2) /= 0) pos = pos + 2 ! FHCRC
+            call skip_gzip_head(src, pos, status)
             if (status /= ZIP_OK) return
-            if (pos > size(src)) then
-                status = ZIP_ERR_TRUNCATED
-                return
-            end if
             call inflate_raw(src(pos:), member, status, used)
             if (status /= ZIP_OK) return
             pos = pos + used
-            if (pos + 7 > size(src)) then
-                status = ZIP_ERR_TRUNCATED
-                return
-            end if
-            if (any(src(pos:pos + 3) /= le32(crc32(member)))) then
-                status = ZIP_ERR_CHECKSUM
-                return
-            end if
-            if (any(src(pos + 4:pos + 7) /= le32(size_mod32(size(member))))) then
-                status = ZIP_ERR_CHECKSUM
-                return
-            end if
+            call check_gzip_end(src, member, pos, status)
+            if (status /= ZIP_OK) return
             n = size(out)
             allocate (joined(n + size(member)))
             joined(1:n) = out
             joined(n + 1:) = member
             call move_alloc(joined, out)
-            pos = pos + 8
             if (pos > size(src)) exit
         end do
-    contains
-        subroutine skip_string(p)
-            integer, intent(inout) :: p
-            do while (p <= size(src))
-                if (src(p) == 0) exit
-                p = p + 1
-            end do
-            if (p > size(src)) status = ZIP_ERR_TRUNCATED
-            p = p + 1
-        end subroutine skip_string
     end subroutine gzip_decompress
+
+    subroutine gzip_decompress_into(src, dst, n, status)
+        !! The same in the first `n` bytes of the caller's dst. ZIP_ERR_SPACE if
+        !! it does not fit, so that a small file cannot fill the memory. Bytes
+        !! of dst behind it may change. Nothing is allocated.
+        integer(int8), intent(in), contiguous :: src(:)
+        integer(int8), intent(inout), contiguous :: dst(:)
+        integer(int64), intent(out) :: n
+        integer, intent(out) :: status
+        integer(int64) :: pos, used, more
+        n = 0
+        pos = 1
+        do
+            call skip_gzip_head(src, pos, status)
+            if (status /= ZIP_OK) return
+            call inflate_into(src(pos:), dst(n + 1:), more, status, used)
+            if (status /= ZIP_OK) return
+            pos = pos + used
+            call check_gzip_end(src, dst(n + 1:n + more), pos, status)
+            if (status /= ZIP_OK) return
+            n = n + more
+            if (pos > size(src)) exit
+        end do
+    end subroutine gzip_decompress_into
+
+    subroutine skip_gzip_head(src, pos, status)
+        integer(int8), intent(in) :: src(:)
+        integer(int64), intent(inout) :: pos
+        integer, intent(out) :: status
+        integer :: flg
+        status = ZIP_ERR_TRUNCATED
+        if (pos + 17 > size(src)) return
+        status = ZIP_ERR_HEADER
+        if (byte(src(pos)) /= 31 .or. byte(src(pos + 1)) /= 139 .or. byte(src(pos + 2)) /= 8) return
+        flg = byte(src(pos + 3))
+        if (iand(flg, 224) /= 0) return
+        status = ZIP_ERR_TRUNCATED
+        pos = pos + 10
+        if (iand(flg, 4) /= 0) then     ! FEXTRA: two-byte length, then the field
+            if (pos + 1 > size(src)) return
+            pos = pos + 2 + byte(src(pos)) + 256 * byte(src(pos + 1))
+        end if
+        if (iand(flg, 8) /= 0) call skip_string()   ! FNAME
+        if (iand(flg, 16) /= 0) call skip_string()  ! FCOMMENT
+        if (iand(flg, 2) /= 0) pos = pos + 2        ! FHCRC
+        if (pos <= size(src)) status = ZIP_OK
+    contains
+        subroutine skip_string()
+            do while (pos <= size(src))
+                if (src(pos) == 0) exit
+                pos = pos + 1
+            end do
+            pos = pos + 1
+        end subroutine skip_string
+    end subroutine skip_gzip_head
+
+    subroutine check_gzip_end(src, member, pos, status)
+        !! CRC-32 and length of a member at src(pos:), which are skipped.
+        integer(int8), intent(in) :: src(:)
+        integer(int8), intent(in), contiguous :: member(:)
+        integer(int64), intent(inout) :: pos
+        integer, intent(out) :: status
+        status = ZIP_ERR_TRUNCATED
+        if (pos + 7 > size(src)) return
+        status = ZIP_ERR_CHECKSUM
+        if (any(src(pos:pos + 3) /= le32(crc32(member)))) return
+        if (any(src(pos + 4:pos + 7) /= le32(size_mod32(size(member))))) return
+        status = ZIP_OK
+        pos = pos + 8
+    end subroutine check_gzip_end
 
     pure integer(int32) function size_mod32(n)
         !! gzip's ISIZE: the length modulo 2**32, as a signed int32.

@@ -239,9 +239,31 @@ contains
         gz = [member(a, .true.), member(b, .false.)]
         call gzip_decompress(gz, out, status)
         call check(status == ZIP_OK .and. same(out, [a, b]), "gzip: two members, all fields")
+        call check_gzip_into(gz, [a, b])
         call inflate_raw(raw_of(a), out, status)
         call check(status == ZIP_OK .and. same(out, a), "raw DEFLATE from zlib")
     end subroutine check_gzip_members
+
+    subroutine check_gzip_into(gz, data)
+        integer(int8), intent(in) :: gz(:), data(:)
+        integer(int8), parameter :: MARK = 77
+        integer(int8), allocatable :: room(:), bad(:)
+        integer(int64) :: n
+        integer :: status
+        allocate (room(size(data) + 9), source=MARK)
+        call gzip_decompress_into(gz, room(:size(data)), n, status)
+        call check(status == ZIP_OK .and. n == size(data), "gzip: two members into exact room")
+        call check(same(room(:size(data)), data) .and. all(room(size(data) + 1:) == MARK), &
+            "gzip: content in the room of the caller")
+        call gzip_decompress_into(gz, room(:size(data) - 1), n, status)
+        call check(status == ZIP_ERR_SPACE, "gzip: one byte too little room")
+        call gzip_decompress_into(gz(:size(gz) - 1), room, n, status)
+        call check(status == ZIP_ERR_TRUNCATED, "gzip: cut in the last length")
+        bad = gz
+        bad(size(bad) - 5) = int(ieor(int(bad(size(bad) - 5)), 1), int8)
+        call gzip_decompress_into(bad, room, n, status)
+        call check(status == ZIP_ERR_CHECKSUM, "gzip: wrong CRC-32 of the second member")
+    end subroutine check_gzip_into
 
     function member(data, fields) result(gz)
         integer(int8), intent(in) :: data(:)
