@@ -4,7 +4,7 @@ license = "MIT"
 author = "Christopher Albert"
 maintainer = "albert@tugraz.at"
 copyright = "Copyright 2026, Christopher Albert"
-description = "DEFLATE, zlib and gzip compression and CRC-32/Adler-32 in Fortran"
+description = "DEFLATE, zlib, gzip and Zstandard compression with their checksums in Fortran"
 
 [build]
 auto-executables = false
